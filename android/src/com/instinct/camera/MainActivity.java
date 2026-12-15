@@ -7,12 +7,19 @@ import android.content.ContentValues;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
 import android.graphics.ImageFormat;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
@@ -51,6 +58,7 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -65,6 +73,14 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final int REQ_PERMS = 41;
+    private static final int MODE_VIDEO = 0;
+    private static final int MODE_PHOTO = 1;
+    private static final int MODE_NIGHT = 2;
+    private static final int MODE_DOC = 3;
+    private static final int MODE_SLOW = 4;
+    private static final int MODE_PANO = 5;
+    private static final int MODE_PORTRAIT = 6;
+    private static final int PANO_FRAMES = 3;
 
     private AutoFitTextureView preview;
     private FrameLayout stage;
@@ -75,6 +91,20 @@ public class MainActivity extends Activity {
     private Button switchBtn;
     private Button qualityBtn;
     private Button photoBtn;
+    private LinearLayout modeBar;
+    private LinearLayout modeRowA;
+    private LinearLayout modeRowB;
+    private final java.util.Map<Integer, Button> modeButtons = new java.util.HashMap<>();
+    private int mode = MODE_VIDEO;
+    private java.util.List<VideoOption> slowOptions = new ArrayList<>();
+    private VideoOption slowOption;
+    private double maxExposureNs = 0;
+    private int maxIso = 0;
+    private boolean manualExposureOk = false;
+    private TextView nightHint;
+    private final java.util.List<int[]> panoPixels = new ArrayList<>();
+    private int panoWidth;
+    private int panoHeight;
 
     private CameraManager cameraManager;
     private CameraDevice cameraDevice;
@@ -192,14 +222,45 @@ public class MainActivity extends Activity {
         bar.addView(recordBtn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
 
+        modeBar = new LinearLayout(this);
+        modeBar.setOrientation(LinearLayout.VERTICAL);
+        modeBar.setPadding(dp(4), dp(6), dp(4), dp(4));
+        modeBar.setBackgroundColor(0x99000000);
+        modeRowA = new LinearLayout(this);
+        modeRowA.setOrientation(LinearLayout.HORIZONTAL);
+        modeRowA.setGravity(Gravity.CENTER);
+        modeRowB = new LinearLayout(this);
+        modeRowB.setOrientation(LinearLayout.HORIZONTAL);
+        modeRowB.setGravity(Gravity.CENTER);
+        modeBar.addView(modeRowA);
+        modeBar.addView(modeRowB);
+        addModeButton("فيديو", MODE_VIDEO, true);
+        addModeButton("صورة", MODE_PHOTO, true);
+        addModeButton("ليلي", MODE_NIGHT, true);
+        addModeButton("مستندات", MODE_DOC, true);
+        addModeButton("بطيء", MODE_SLOW, false);
+        addModeButton("بانوراما", MODE_PANO, true);
+        addModeButton("بورتريه", MODE_PORTRAIT, true);
+
+        LinearLayout stack = new LinearLayout(this);
+        stack.setOrientation(LinearLayout.VERTICAL);
+        stack.addView(modeBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        stack.addView(bar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         FrameLayout.LayoutParams bv = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         bv.gravity = Gravity.BOTTOM;
-        root.addView(bar, bv);
+        root.addView(stack, bv);
 
         recordBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                if (recording) stopRecording(); else startRecording();
+                if (mode == MODE_VIDEO || mode == MODE_SLOW) {
+                    if (recording) stopRecording(); else startRecording();
+                } else {
+                    takePhoto();
+                }
             }
         });
         switchBtn.setOnClickListener(new View.OnClickListener() {
@@ -213,7 +274,7 @@ public class MainActivity extends Activity {
         qualityBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recording) { toast("أوقف التسجيل الأول"); return; }
-                showQualityDialog();
+                if (mode == MODE_SLOW) showSlowDialog(); else showQualityDialog();
             }
         });
         photoBtn.setOnClickListener(new View.OnClickListener() {
@@ -228,6 +289,75 @@ public class MainActivity extends Activity {
         });
 
         setContentView(root);
+        updateModeUi();
+    }
+
+    private void addModeButton(String text, final int value, boolean visible) {
+        Button b = makeButton(text, 0xFF333333);
+        b.setTextSize(12f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.setMargins(dp(3), 0, dp(3), 0);
+        b.setVisibility(visible ? View.VISIBLE : View.GONE);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { selectMode(value); }
+        });
+        modeButtons.put(value, b);
+        LinearLayout row = modeRowA.getChildCount() < 4 ? modeRowA : modeRowB;
+        row.addView(b, lp);
+    }
+
+    private void selectMode(int value) {
+        if (value == MODE_SLOW && slowOptions.isEmpty()) {
+            toast("الموبايل ده مش مبلّغ إن فيه تصوير بطيء");
+            return;
+        }
+        if (recording) stopRecording();
+        mode = value;
+        updateModeUi();
+        closeCamera();
+        openCamera();
+    }
+
+    private void updateModeUi() {
+        for (java.util.Map.Entry<Integer, Button> entry : modeButtons.entrySet()) {
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setCornerRadius(dp(18));
+            bg.setColor(entry.getKey() == mode ? 0xFFC9A227 : 0xFF333333);
+            entry.getValue().setBackground(bg);
+        }
+        boolean videoMode = mode == MODE_VIDEO || mode == MODE_SLOW;
+        if (photoBtn != null) photoBtn.setVisibility(View.GONE);
+        if (recordBtn != null) {
+            if (videoMode) recordBtn.setText(recording ? "إيقاف" : "تسجيل");
+            else if (mode == MODE_PANO) recordBtn.setText("صوّر " + (panoPixels.size() + 1) + " من " + PANO_FRAMES);
+            else recordBtn.setText("التقاط");
+        }
+        if (qualityBtn != null) {
+            boolean show;
+            if (mode == MODE_SLOW) show = slowOptions.size() > 1;
+            else if (mode == MODE_VIDEO) show = videoOptions.size() > 1;
+            else show = false;
+            qualityBtn.setVisibility(show ? View.VISIBLE : View.GONE);
+            if (mode == MODE_SLOW && slowOption != null) qualityBtn.setText(slowOption.shortName());
+            else if (selectedOption != null) qualityBtn.setText(selectedOption.shortName());
+        }
+        if (hintView != null && !recording) {
+            if (mode == MODE_NIGHT) {
+                hintView.setText("ثبّت الموبايل — التصوير الليلي بيفتح الغالق أطول");
+            } else if (mode == MODE_DOC) {
+                hintView.setText("صوّر الورقة من فوق، وخلفيتها مختلفة عن لون الورق");
+            } else if (mode == MODE_SLOW) {
+                hintView.setText("التسجيل بسرعة عالية — بيتشغّل بطيء في جوجل فوتوز");
+            } else if (mode == MODE_PANO) {
+                hintView.setText("صوّر ٣ صور وانت بتحرّك الموبايل لليمين شوية كل مرة");
+            } else if (mode == MODE_PORTRAIT) {
+                hintView.setText("بورتريه: خلي وش الشخص في النص — الخلفية بتتشوّش");
+            } else {
+                hintView.setText("اضغط في أي مكان على الشاشة عشان تركّز وتضبط الإضاءة");
+            }
+        }
     }
 
     private Button makeButton(String text, int color) {
@@ -409,6 +539,7 @@ public class MainActivity extends Activity {
         if (videoOptions.isEmpty()) {
             videoOptions.add(new VideoOption(1920, 1080, 30, 16000000, "video/avc"));
         }
+        readCapabilities();
         selectedOption = savedOption();
         videoSize = new Size(selectedOption.width, selectedOption.height);
         photoSize = pickPhotoSize(map);
@@ -434,8 +565,8 @@ public class MainActivity extends Activity {
             int fps = maxFpsFor(mime, size);
             if (fps < 15) continue;
             int useFps = Math.min(30, fps);
-            long bits = (long) size.getWidth() * size.getHeight() * useFps * 15L / 100L;
-            int bitrate = (int) Math.max(16000000L, Math.min(120000000L, bits));
+            long bits = (long) size.getWidth() * size.getHeight() * useFps * 20L / 100L;
+            int bitrate = (int) Math.max(20000000L, Math.min(150000000L, bits));
             return new VideoOption(size.getWidth(), size.getHeight(), useFps, bitrate, mime);
         }
         return null;
@@ -463,6 +594,64 @@ public class MainActivity extends Activity {
             return best;
         } catch (Exception e) {
             return 0;
+        }
+    }
+
+    /* بيقرأ من الكاميرا: هل بتسمح بغالق/ISO يدوي، وهل فيها تصوير سريع. */
+    private void readCapabilities() {
+        manualExposureOk = false;
+        maxExposureNs = 0;
+        maxIso = 0;
+        try {
+            int[] aeModes = characteristics.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES);
+            if (aeModes != null) {
+                for (int value : aeModes) {
+                    if (value == CaptureRequest.CONTROL_AE_MODE_OFF) manualExposureOk = true;
+                }
+            }
+            Range<Long> exposure = characteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            if (exposure != null) maxExposureNs = exposure.getUpper();
+            Range<Integer> iso = characteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            if (iso != null) maxIso = iso.getUpper();
+        } catch (Exception ignored) { }
+
+        slowOptions.clear();
+        try {
+            StreamConfigurationMap map = characteristics.get(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            Size[] sizes = map == null ? null : map.getHighSpeedVideoSizes();
+            if (sizes != null) {
+                for (Size size : sizes) {
+                    Range<Integer>[] ranges = map.getHighSpeedVideoFpsRangesFor(size);
+                    if (ranges == null) continue;
+                    int best = 0;
+                    for (Range<Integer> range : ranges) best = Math.max(best, range.getUpper());
+                    if (best < 120) continue;
+                    long bits = (long) size.getWidth() * size.getHeight() * best * 8L / 100L;
+                    int bitrate = (int) Math.max(16000000L, Math.min(120000000L, bits));
+                    slowOptions.add(new VideoOption(size.getWidth(), size.getHeight(), best, bitrate, "video/avc"));
+                }
+                /* الأفضل: ١٢٠ إطار بأكبر مقاس (1080p قبل 720p)، وبعده أعلى معدل متاح. */
+                Collections.sort(slowOptions, new Comparator<VideoOption>() {
+                    @Override public int compare(VideoOption a, VideoOption b) {
+                        boolean a120 = a.fps == 120;
+                        boolean b120 = b.fps == 120;
+                        if (a120 != b120) return a120 ? -1 : 1;
+                        if (a.fps != b.fps) return b.fps - a.fps;
+                        return b.width * b.height - a.width * a.height;
+                    }
+                });
+            }
+        } catch (Exception ignored) { }
+
+        Button slowBtn = modeButtons.get(MODE_SLOW);
+        if (slowOptions.isEmpty()) {
+            if (slowBtn != null) slowBtn.setVisibility(View.GONE);
+            slowOption = null;
+            if (mode == MODE_SLOW) mode = MODE_VIDEO;
+        } else {
+            if (slowBtn != null) slowBtn.setVisibility(View.VISIBLE);
+            if (slowOption == null) slowOption = slowOptions.get(0);
         }
     }
 
@@ -721,7 +910,7 @@ public class MainActivity extends Activity {
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
         recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
-        VideoOption option = selectedOption;
+        VideoOption option = (mode == MODE_SLOW && slowOption != null) ? slowOption : selectedOption;
         recorder.setVideoSize(option.width, option.height);
         recorder.setVideoFrameRate(option.fps);
         recorder.setVideoEncodingBitRate(option.bitrate);
@@ -758,6 +947,10 @@ public class MainActivity extends Activity {
     }
 
     private void startRecordSession() throws Exception {
+        if (mode == MODE_SLOW) {
+            startSlowRecordSession();
+            return;
+        }
         if (session != null) { session.close(); session = null; }
         SurfaceTexture st = previewTexture();
         if (st == null) throw new Exception("no preview surface");
@@ -804,6 +997,68 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 toast("مش قادر أجهّز التسجيل");
+                                cleanupRecorder();
+                                closePendingOutput();
+                            }
+                        });
+                    }
+                }, bgHandler);
+    }
+
+    /* تسجيل بطيء: جلسة تصوير سريعة مقيّدة بمقاسات الجهاز. */
+    private void startSlowRecordSession() throws Exception {
+        if (slowOption == null) throw new Exception("no slow option");
+        if (session != null) { session.close(); session = null; }
+        SurfaceTexture st = previewTexture();
+        if (st == null) throw new Exception("no preview surface");
+        releaseSurfaces();
+        previewSurface = new Surface(st);
+        recordSurface = recorder.getSurface();
+        final Surface previewRef = previewSurface;
+        final Surface recordRef = recordSurface;
+        final CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+        builder.addTarget(previewRef);
+        builder.addTarget(recordRef);
+        applyFocusModes(builder, true);
+        sessionBuilder = builder;
+        cameraDevice.createConstrainedHighSpeedCaptureSession(
+                Arrays.asList(previewRef, recordRef),
+                new CameraCaptureSession.StateCallback() {
+                    @Override public void onConfigured(CameraCaptureSession s) {
+                        session = s;
+                        try {
+                            recorder.start();
+                        } catch (Exception e) {
+                            runOnUiThread(new Runnable() {
+                                @Override public void run() {
+                                    toast("الموبايل رفض التسجيل البطيء بالمقاس ده");
+                                    cleanupRecorder();
+                                    closePendingOutput();
+                                    mode = MODE_VIDEO;
+                                    updateModeUi();
+                                    createPreviewSession();
+                                }
+                            });
+                            return;
+                        }
+                        try {
+                            CameraConstrainedHighSpeedCaptureSession hs =
+                                    (CameraConstrainedHighSpeedCaptureSession) s;
+                            hs.setRepeatingBurst(hs.createHighSpeedRequestList(builder.build()), null, bgHandler);
+                        } catch (Exception ignored) { }
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                recording = true;
+                                recordStart = System.currentTimeMillis();
+                                updateRecordUi();
+                                startTicker();
+                            }
+                        });
+                    }
+                    @Override public void onConfigureFailed(CameraCaptureSession s) {
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() {
+                                toast("مش قادر أجهّز التسجيل البطيء");
                                 cleanupRecorder();
                                 closePendingOutput();
                             }
@@ -1037,6 +1292,18 @@ public class MainActivity extends Activity {
                     ? (sensorOrientation + degrees) % 360
                     : (sensorOrientation - degrees + 360) % 360;
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegRotation);
+            if (mode == MODE_NIGHT) {
+                if (manualExposureOk && maxExposureNs > 0 && maxIso > 0) {
+                    long exposure = (long) Math.min(maxExposureNs, 1000000000L);
+                    if (exposure < 1000000L) exposure = 1000000L;
+                    int iso = Math.min(maxIso, 6400);
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                    builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposure);
+                    builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+                } else {
+                    toast("الموبايل ده مش بيسمح بغالق يدوي — التصوير هيبقى بالوضع العادي");
+                }
+            }
             session.capture(builder.build(), null, bgHandler);
         } catch (Exception e) {
             takingPhoto = false;
@@ -1052,6 +1319,28 @@ public class MainActivity extends Activity {
             java.nio.ByteBuffer buffer = image.getPlanes()[0].getBuffer();
             byte[] bytes = new byte[buffer.remaining()];
             buffer.get(bytes);
+            if (mode == MODE_DOC) {
+                bytes = enhanceDocument(bytes);
+            } else if (mode == MODE_PORTRAIT) {
+                bytes = portraitEffect(bytes);
+            } else if (mode == MODE_PANO) {
+                addPanoFrame(bytes);
+                return;
+            }
+            saveImageBytes(bytes);
+        } catch (Exception e) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { toast("الصورة مش اتحفظت"); }
+            });
+        } finally {
+            if (image != null) image.close();
+            takingPhoto = false;
+        }
+    }
+
+    /* بيحفظ صورة JPEG في الاستوديو، سواء جاية من الكاميرا أو من اللصق. */
+    private void saveImageBytes(byte[] bytes) throws Exception {
+        try {
             String name = "IMG_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
             if (Build.VERSION.SDK_INT >= 29) {
                 ContentValues values = new ContentValues();
@@ -1081,20 +1370,272 @@ public class MainActivity extends Activity {
                 MediaScannerConnection.scanFile(this, new String[]{file.getAbsolutePath()},
                         new String[]{"image/jpeg"}, null);
             }
-            runOnUiThread(new Runnable() {
-                @Override public void run() { toast("تم حفظ الصورة"); }
-            });
-        } catch (Exception e) {
-            runOnUiThread(new Runnable() {
-                @Override public void run() { toast("الصورة مش اتحفظت"); }
-            });
-        } finally {
-            if (image != null) image.close();
-            takingPhoto = false;
+        } catch (Exception error) {
+            throw error;
         }
     }
 
     /* ---------- اختيار الجودة ---------- */
+
+    /* ---------- وضع المستندات: تباين أعلى وقص للحواف ---------- */
+
+    private byte[] enhanceDocument(byte[] jpeg) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
+            long pixels = (long) bounds.outWidth * bounds.outHeight;
+            if (pixels > 20000000L) return jpeg; /* صور ضخمة: نسيبها زي ما هي */
+            Bitmap source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+            if (source == null) return jpeg;
+            Bitmap boosted = Bitmap.createBitmap(source.getWidth(), source.getHeight(), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(boosted);
+            float contrast = 1.35f;
+            float shift = (-0.5f * contrast + 0.5f) * 255f;
+            ColorMatrix matrix = new ColorMatrix(new float[]{
+                    contrast, 0, 0, 0, shift,
+                    0, contrast, 0, 0, shift,
+                    0, 0, contrast, 0, shift,
+                    0, 0, 0, 1, 0
+            });
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setColorFilter(new ColorMatrixColorFilter(matrix));
+            canvas.drawBitmap(source, 0, 0, paint);
+            Bitmap result = autoCrop(boosted);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            result.compress(Bitmap.CompressFormat.JPEG, 95, out);
+            byte[] enhanced = out.toByteArray();
+            if (result != source && result != boosted) result.recycle();
+            if (boosted != source) boosted.recycle();
+            source.recycle();
+            return enhanced.length > 1000 ? enhanced : jpeg;
+        } catch (Throwable error) {
+            return jpeg;
+        }
+    }
+
+    /* قص بسيط: بيشيل الحواف اللي لونها زي لون الخلفية حوالين الورقة. */
+    private Bitmap autoCrop(Bitmap source) {
+        int width = source.getWidth();
+        int height = source.getHeight();
+        int step = Math.max(1, Math.min(width, height) / 300);
+        int cornerColor = averageCorner(source, step);
+        int left = width;
+        int right = 0;
+        int top = height;
+        int bottom = 0;
+        for (int y = 0; y < height; y += step) {
+            for (int x = 0; x < width; x += step) {
+                int pixel = source.getPixel(x, y);
+                if (difference(pixel, cornerColor) > 60) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                    if (y < top) top = y;
+                    if (y > bottom) bottom = y;
+                }
+            }
+        }
+        if (right <= left || bottom <= top) return source;
+        int margin = Math.max(4, step * 2);
+        left = Math.max(0, left - margin);
+        top = Math.max(0, top - margin);
+        right = Math.min(width - 1, right + margin);
+        bottom = Math.min(height - 1, bottom + margin);
+        if ((right - left) * (bottom - top) > width * height * 0.96) return source;
+        return Bitmap.createBitmap(source, left, top, right - left + 1, bottom - top + 1);
+    }
+
+    private int averageCorner(Bitmap source, int step) {
+        int width = source.getWidth();
+        int height = source.getHeight();
+        long r = 0, g = 0, b = 0;
+        int count = 0;
+        for (int y = 0; y < Math.min(height, step * 6); y += step) {
+            for (int x = 0; x < Math.min(width, step * 6); x += step) {
+                int pixel = source.getPixel(x, y);
+                r += (pixel >> 16) & 0xFF;
+                g += (pixel >> 8) & 0xFF;
+                b += pixel & 0xFF;
+                count += 1;
+            }
+        }
+        if (count == 0) return 0xFFFFFFFF;
+        return 0xFF000000 | ((int) (r / count) << 16) | ((int) (g / count) << 8) | (int) (b / count);
+    }
+
+    private int difference(int a, int b) {
+        int dr = Math.abs(((a >> 16) & 0xFF) - ((b >> 16) & 0xFF));
+        int dg = Math.abs(((a >> 8) & 0xFF) - ((b >> 8) & 0xFF));
+        int db = Math.abs((a & 0xFF) - (b & 0xFF));
+        return (dr + dg + db) / 3;
+    }
+
+    /* ---------- التصوير البطيء ---------- */
+
+    /* ---------- بانوراما: ٣ صور بتتلزق بمنطقة تراكب ---------- */
+
+    private void addPanoFrame(byte[] jpeg) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
+            int longSide = Math.max(bounds.outWidth, bounds.outHeight);
+            int sample = 1;
+            while (longSide / (sample * 2) >= 1800) sample *= 2;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = sample;
+            Bitmap frame = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, opts);
+            if (frame == null) throw new Exception("decode failed");
+            int width = frame.getWidth();
+            int height = frame.getHeight();
+            int[] pixels = new int[width * height];
+            frame.getPixels(pixels, 0, width, 0, 0, width, height);
+            frame.recycle();
+            if (panoPixels.isEmpty()) {
+                panoWidth = width;
+                panoHeight = height;
+            } else if (width != panoWidth || height != panoHeight) {
+                int[] scaled = new int[panoWidth * panoHeight];
+                /* صور بمقاس مختلف: بنعيد أخذ العينات لأقرب شبكة. */
+                for (int y = 0; y < panoHeight; y += 1) {
+                    int sy = Math.min(height - 1, y * height / panoHeight);
+                    for (int x = 0; x < panoWidth; x += 1) {
+                        int sx = Math.min(width - 1, x * width / panoWidth);
+                        scaled[y * panoWidth + x] = pixels[sy * width + sx];
+                    }
+                }
+                pixels = scaled;
+            }
+            panoPixels.add(pixels);
+        } catch (Throwable error) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { toast("الصورة دي مش دخلت البانوراما"); }
+            });
+        }
+        if (panoPixels.size() >= PANO_FRAMES) {
+            stitchPano();
+        } else {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    toast("تمام — حرّك الموبايل لليمين وصوّر الصورة اللي بعدها");
+                    updateModeUi();
+                }
+            });
+        }
+    }
+
+    private void stitchPano() {
+        final java.util.List<int[]> frames = new ArrayList<>(panoPixels);
+        panoPixels.clear();
+        try {
+            PanoStitcher.Result result = PanoStitcher.stitch(
+                    frames.toArray(new int[frames.size()][]), panoWidth, panoHeight);
+            if (result == null) {
+                for (int[] frame : frames) savePixels(frame, panoWidth, panoHeight);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        toast("مقدرتش ألزقهم مع بعض — حفظتهم صور منفصلة");
+                        updateModeUi();
+                    }
+                });
+                return;
+            }
+            savePixels(result.pixels, result.width, result.height);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    toast("البانوراما اتحفظت");
+                    updateModeUi();
+                }
+            });
+        } catch (Throwable error) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    toast("البانوراما فشلت — جرّب تاني وحرّك الموبايل أقل");
+                    updateModeUi();
+                }
+            });
+        }
+    }
+
+    private void savePixels(int[] pixels, int width, int height) {
+        try {
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            bitmap.setPixels(pixels, 0, width, 0, 0, width, height);
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out);
+            bitmap.recycle();
+            saveImageBytes(out.toByteArray());
+        } catch (Throwable ignored) { }
+    }
+
+    /* ---------- بورتريه: تأثير تشويش حول الوش، مش بوكيه حقيقي ---------- */
+
+    private byte[] portraitEffect(byte[] jpeg) {
+        try {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length, bounds);
+            if ((long) bounds.outWidth * bounds.outHeight > 16000000L) return jpeg;
+            Bitmap source = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.length);
+            if (source == null) return jpeg;
+            int width = source.getWidth();
+            int height = source.getHeight();
+            int smallW = Math.max(1, width / 16);
+            int smallH = Math.max(1, height / 16);
+            Bitmap small = Bitmap.createScaledBitmap(source, smallW, smallH, true);
+            Bitmap blurred = Bitmap.createScaledBitmap(small, width, height, true);
+            small.recycle();
+            Bitmap out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(out);
+            canvas.drawBitmap(blurred, 0, 0, null);
+            blurred.recycle();
+            Bitmap sharpMasked = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            Canvas maskCanvas = new Canvas(sharpMasked);
+            maskCanvas.drawBitmap(source, 0, 0, null);
+            Paint maskPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            android.graphics.RadialGradient gradient = new android.graphics.RadialGradient(
+                    width / 2f, height * 0.42f, Math.min(width, height) * 0.42f,
+                    new int[]{0xFF000000, 0xFF000000, 0x00000000},
+                    new float[]{0f, 0.55f, 1f}, android.graphics.Shader.TileMode.CLAMP);
+            maskPaint.setShader(gradient);
+            maskPaint.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
+            maskCanvas.drawRect(0, 0, width, height, maskPaint);
+            canvas.drawBitmap(sharpMasked, 0, 0, null);
+            sharpMasked.recycle();
+            source.recycle();
+            ByteArrayOutputStream outStream = new ByteArrayOutputStream();
+            out.compress(Bitmap.CompressFormat.JPEG, 95, outStream);
+            out.recycle();
+            byte[] result = outStream.toByteArray();
+            return result.length > 1000 ? result : jpeg;
+        } catch (Throwable error) {
+            return jpeg;
+        }
+    }
+
+    private void showSlowDialog() {
+        if (slowOptions.isEmpty()) { toast("مفيش تصوير بطيء على الجهاز ده"); return; }
+        String[] items = new String[slowOptions.size()];
+        int checked = 0;
+        for (int i = 0; i < slowOptions.size(); i += 1) {
+            VideoOption option = slowOptions.get(i);
+            items[i] = option.width + "x" + option.height + " · " + option.fps + " إطار/ث";
+            if (option == slowOption) checked = i;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("التصوير البطيء");
+        builder.setSingleChoiceItems(items, checked, new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface dialog, int which) {
+                slowOption = slowOptions.get(which);
+                dialog.dismiss();
+                if (qualityBtn != null) qualityBtn.setText(slowOption.shortName());
+                closeCamera();
+                openCamera();
+            }
+        });
+        builder.setNegativeButton("إلغاء", null);
+        builder.show();
+    }
 
     private void showQualityDialog() {
         if (videoOptions.isEmpty()) { toast("مفيش خيارات جودة على الجهاز ده"); return; }
@@ -1128,4 +1669,4 @@ public class MainActivity extends Activity {
             }
         });
     }
-}
+                }
