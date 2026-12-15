@@ -169,6 +169,9 @@ public class MainActivity extends Activity {
     private boolean flashAvailable = false;
     private boolean photoMaxRes = false;
     private String photoReason = "لسه مش متحدد";
+    private boolean photoWide = false;
+    private Size photoSize43;
+    private Size photoSize169;
     private boolean maxResRejected = false;
     private final Runnable reopenRunnable = new Runnable() {
         @Override public void run() { openWhenReady(); }
@@ -183,6 +186,7 @@ public class MainActivity extends Activity {
         ui = new Handler(Looper.getMainLooper());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         prefs = getSharedPreferences("camera", MODE_PRIVATE);
+        photoWide = prefs != null && prefs.getBoolean("photo_wide", false);
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
         buildUi();
     }
@@ -331,9 +335,16 @@ public class MainActivity extends Activity {
         qualityBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recording) { toast("أوقف التسجيل الأول"); return; }
-                if (mode == MODE_SLOW) showSlowDialog();
-                else if (mode == MODE_VIDEO) showQualityDialog();
-                else if (photoSize != null) {
+                if (mode == MODE_SLOW) { showSlowDialog(); return; }
+                if (mode == MODE_VIDEO) { showQualityDialog(); return; }
+                if (photoSize43 != null && photoSize169 != null) {
+                    photoWide = !photoWide;
+                    applyPhotoAspect();
+                    toast(photoWide ? "الصورة 16:9 (أعرض، بتقص من فوق وتحت)"
+                            : "الصورة 4:3 (الصورة كاملة)");
+                    return;
+                }
+                if (photoSize != null) {
                     toast("أعلى دقة للصورة: " + photoSize.getWidth() + "x" + photoSize.getHeight()
                             + " (" + megapixels(photoSize) + ") · جودة JPEG 100");
                 }
@@ -554,7 +565,11 @@ public class MainActivity extends Activity {
             qualityBtn.setVisibility(show ? View.VISIBLE : View.GONE);
             if (mode == MODE_SLOW && slowOption != null) qualityBtn.setText(slowOption.shortName());
             else if (mode == MODE_VIDEO && selectedOption != null) qualityBtn.setText(selectedOption.shortName());
-            else if (photoSize != null) qualityBtn.setText(megapixels(photoSize));
+            else if (photoSize != null) {
+                String aspect = aspectLabel(photoSize);
+                qualityBtn.setText(aspect.length() == 0 ? megapixels(photoSize)
+                        : megapixels(photoSize) + " · " + aspect);
+            }
         }
         if (hintView != null && !recording) {
             if (mode == MODE_NIGHT) {
@@ -1153,12 +1168,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    /* أعلى دقة صورة: بنسأل الأول عن خريطة الدقة الكاملة (multi-resolution، أندرويد ١٢+)
-       اللي فيها الـ64 ميجابكسل، وبعدها الخريطة العادية. */
-    private Size pickPhotoSize(StreamConfigurationMap map) {
+    /* كل مقاسات JPEG المتاحة: خريطة الدقة الكاملة (لو موجودة) + الخريطة العادية. */
+    private java.util.List<Size> jpegCandidates(StreamConfigurationMap map) {
+        java.util.List<Size> list = new java.util.ArrayList<>();
         photoMaxRes = false;
-        photoReason = "لسه مش متحدد";
-        Size best = null;
         if (!maxResRejected && Build.VERSION.SDK_INT >= 31) {
             try {
                 MultiResolutionStreamConfigurationMap big = characteristics == null ? null
@@ -1167,49 +1180,89 @@ public class MainActivity extends Activity {
                     java.util.Collection<MultiResolutionStreamInfo> infos = big.getOutputInfo(ImageFormat.JPEG);
                     if (infos != null) {
                         for (MultiResolutionStreamInfo info : infos) {
-                            int w = info.getWidth();
-                            int h = info.getHeight();
-                            if (w > 12000 || h > 9000) continue;
-                            if (best == null || (long) w * h > (long) best.getWidth() * best.getHeight()) {
-                                best = new Size(w, h);
-                            }
+                            Size size = new Size(info.getWidth(), info.getHeight());
+                            if (!list.contains(size)) list.add(size);
                         }
                     }
                 }
-            } catch (Exception ignored) { }
-            if (best != null) {
-                photoMaxRes = true;
-                photoReason = "من خريطة الدقة الكاملة (multi-resolution)";
-            } else {
-                photoReason = "خريطة الدقة الكاملة مفيش فيها أكبر من العادي";
+            } catch (Exception e) {
+                photoReason = "خطأ في خريطة الدقة الكاملة: " + e.getClass().getSimpleName();
             }
-        } else if (maxResRejected) {
-            photoReason = "الدقة الكاملة اترفضت وقت تجهيز السشن";
-        } else {
-            photoReason = "أندرويد أقل من ١٢";
         }
-        if (best == null && map != null) {
+        if (map != null) {
             Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
             if (sizes != null) {
-                for (Size s : sizes) {
-                    if (s.getWidth() > 12000 || s.getHeight() > 9000) continue;
-                    if (best == null || (long) s.getWidth() * s.getHeight() > (long) best.getWidth() * best.getHeight()) {
-                        best = s;
-                    }
+                for (Size size : sizes) {
+                    if (!list.contains(size)) list.add(size);
                 }
             }
         }
-        if (best == null) {
-            photoReason = "مفيش أي مقاس JPEG";
-            return new Size(1920, 1080);
-        }
-        if (!photoMaxRes) {
-            photoReason = photoReason + " · استخدمنا أكبر مقاس JPEG عادي";
+        return list;
+    }
+
+    private boolean isRatio(Size size, double want) {
+        double ratio = (double) size.getWidth() / size.getHeight();
+        return Math.abs(ratio - want) <= 0.06;
+    }
+
+    private Size largestOf(java.util.List<Size> list, double ratio) {
+        Size best = null;
+        for (Size size : list) {
+            if (size.getWidth() > 12000 || size.getHeight() > 9000) continue;
+            if (ratio > 0 && !isRatio(size, ratio)) continue;
+            if (best == null || (long) size.getWidth() * size.getHeight()
+                    > (long) best.getWidth() * best.getHeight()) {
+                best = size;
+            }
         }
         return best;
     }
 
-    /* تقرير مفصّل عن كل كاميرا في الموبايل: بنضغط مطوّل على شريحة الدقة. */
+    /* 4:3 هو الافتراضي عشان الصورة تبقى كاملة، و16:9 اختياري.
+       الاختيار بالمساحة والنسبة مش بالعرض. */
+    private Size pickPhotoSize(StreamConfigurationMap map) {
+        java.util.List<Size> list = jpegCandidates(map);
+        photoSize43 = largestOf(list, 4.0 / 3.0);
+        photoSize169 = largestOf(list, 16.0 / 9.0);
+        Size chosen = photoWide ? photoSize169 : photoSize43;
+        if (chosen == null) chosen = photoWide ? photoSize43 : photoSize169;
+        if (chosen == null) chosen = largestOf(list, 0);
+        if (chosen == null) {
+            photoReason = "مفيش أي مقاس JPEG";
+            return new Size(1920, 1080);
+        }
+        if (photoReason.startsWith("خطأ")) {
+            /* سبب الخطأ بيفضل ظاهر */
+        } else if (photoMaxRes) {
+            photoReason = "من خريطة الدقة الكاملة (multi-resolution)";
+        } else if (maxResRejected) {
+            photoReason = "الدقة الكاملة اترفضت وقت تجهيز السشن · استخدمنا أكبر مقاس JPEG عادي";
+        } else {
+            photoReason = "الكاميرا مش مقدمة خريطة دقة كاملة · استخدمنا أكبر مقاس JPEG عادي";
+        }
+        return chosen;
+    }
+
+    private String aspectLabel(Size size) {
+        if (size == null) return "";
+        if (isRatio(size, 4.0 / 3.0)) return "4:3";
+        if (isRatio(size, 16.0 / 9.0)) return "16:9";
+        if (isRatio(size, 1.0)) return "1:1";
+        return size.getWidth() + ":" + size.getHeight();
+    }
+
+    private void applyPhotoAspect() {
+        Size next = photoWide ? photoSize169 : photoSize43;
+        if (next == null) next = photoWide ? photoSize43 : photoSize169;
+        if (next == null) return;
+        photoSize = next;
+        if (prefs != null) prefs.edit().putBoolean("photo_wide", photoWide).apply();
+        setupImageReader();
+        closeCamera();
+        openCamera();
+        updateModeUi();
+    }
+
     private String maxSizeText(Size[] sizes) {
         if (sizes == null || sizes.length == 0) return "مفيش";
         Size best = sizes[0];
@@ -1235,7 +1288,17 @@ public class MainActivity extends Activity {
                 StreamConfigurationMap map = c.get(
                         CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                 if (map != null) {
-                    sb.append("  أكبر JPEG: ").append(maxSizeText(map.getOutputSizes(ImageFormat.JPEG))).append("\n");
+                    Size[] jpegAll = map.getOutputSizes(ImageFormat.JPEG);
+                    if (jpegAll != null) {
+                        sb.append("  كل مقاسات JPEG:\n");
+                        for (int i = 0; i < jpegAll.length; i++) {
+                            sb.append("    ").append(i).append(") ")
+                                    .append(jpegAll[i].getWidth()).append("x")
+                                    .append(jpegAll[i].getHeight()).append("  ")
+                                    .append(aspectLabel(jpegAll[i])).append("\n");
+                        }
+                    }
+                    sb.append("  أكبر JPEG: ").append(maxSizeText(jpegAll)).append("\n");
                     sb.append("  أكبر YUV: ").append(maxSizeText(map.getOutputSizes(ImageFormat.YUV_420_888))).append("\n");
                     sb.append("  أكبر تسجيل: ").append(maxSizeText(map.getOutputSizes(MediaRecorder.class))).append("\n");
                     Size[] hs = map.getHighSpeedVideoSizes();
