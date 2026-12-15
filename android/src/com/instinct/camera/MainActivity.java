@@ -407,7 +407,7 @@ public class MainActivity extends Activity {
             }
         }
         if (videoOptions.isEmpty()) {
-            videoOptions.add(new VideoOption(1920, 1080, 30, 16000000, "video/avc", null));
+            videoOptions.add(new VideoOption(1920, 1080, 30, 16000000, "video/avc"));
         }
         selectedOption = savedOption();
         videoSize = new Size(selectedOption.width, selectedOption.height);
@@ -436,7 +436,7 @@ public class MainActivity extends Activity {
             int useFps = Math.min(30, fps);
             long bits = (long) size.getWidth() * size.getHeight() * useFps * 15L / 100L;
             int bitrate = (int) Math.max(16000000L, Math.min(120000000L, bits));
-            return new VideoOption(size.getWidth(), size.getHeight(), useFps, bitrate, mime, null);
+            return new VideoOption(size.getWidth(), size.getHeight(), useFps, bitrate, mime);
         }
         return null;
     }
@@ -506,8 +506,19 @@ public class MainActivity extends Activity {
                 if (saved.equals(option.width + "x" + option.height + "-" + option.mime)) return option;
             }
         }
+        return defaultOption();
+    }
+
+    /* الافتراضي: 4K UHD (3840x2160) عشان يوتيوب، وبعده أكبر مقاس قياسي 16:9. */
+    private VideoOption defaultOption() {
         for (VideoOption option : videoOptions) {
-            if (option.fps >= 24) return option;
+            if (option.isUhd() && option.fps >= 24) return option;
+        }
+        for (VideoOption option : videoOptions) {
+            if (option.standard && option.fps >= 24) return option;
+        }
+        for (VideoOption option : videoOptions) {
+            if (option.standard) return option;
         }
         return videoOptions.get(0);
     }
@@ -925,33 +936,81 @@ public class MainActivity extends Activity {
         final int fps;
         final int bitrate;
         final String mime;
-        final String label;
+        final String name;
+        final boolean standard;
+        final String ratio;
 
-        VideoOption(int width, int height, int fps, int bitrate, String mime, String label) {
+        VideoOption(int width, int height, int fps, int bitrate, String mime) {
             this.width = width;
             this.height = height;
             this.fps = fps;
             this.bitrate = bitrate;
             this.mime = mime;
-            this.label = label;
+            this.ratio = ratioOf(width, height);
+            this.name = nameOf(width, height);
+            this.standard = !"غير قياسي".equals(this.name);
         }
 
         boolean isHevc() {
             return "video/hevc".equals(mime);
         }
 
+        boolean isUhd() {
+            return width == 3840 && height == 2160;
+        }
+
         String shortName() {
-            if (width >= 7000) return "8K";
-            if (width >= 3800) return "4K";
-            if (width >= 2500) return "2.7K";
-            if (width >= 1900) return "1080p";
-            if (width >= 1200) return "720p";
-            return height + "p";
+            return name;
         }
 
         String describe() {
-            return shortName() + " · " + width + "x" + height + " · " + fps + " إطار/ث · "
+            String head = standard ? name : ("غير قياسي (" + ratio + ")");
+            return head + " · " + width + "x" + height + " · " + fps + " إطار/ث · "
                     + (bitrate / 1000000) + " ميجابت/ث · " + (isHevc() ? "HEVC" : "H.264");
+        }
+
+        static String nameOf(int w, int h) {
+            if (w == 3840 && h == 2160) return "4K UHD";
+            if (w == 4096 && h == 2160) return "4K DCI";
+            if (w == 7680 && h == 4320) return "8K UHD";
+            if (w == 8192 && h == 4320) return "8K DCI";
+            double r = (double) w / h;
+            if (Math.abs(r - 16.0 / 9.0) <= 0.02) {
+                if (h >= 4000) return "8K UHD";
+                if (h >= 2000) return "4K UHD";
+                if (h >= 1400) return "1440p";
+                if (h >= 1000) return "1080p";
+                if (h >= 700) return "720p";
+                return h + "p";
+            }
+            return "غير قياسي";
+        }
+
+        /* نسبة مفهومة: 16:9، 4:3، 20:9 ... وإلا النسبة المختصرة. */
+        static String ratioOf(int w, int h) {
+            double r = (double) w / h;
+            String[] names = {"16:9", "4:3", "3:2", "5:4", "21:9", "20:9", "18:9", "1:1"};
+            double[] values = {16.0 / 9.0, 4.0 / 3.0, 3.0 / 2.0, 5.0 / 4.0,
+                    21.0 / 9.0, 20.0 / 9.0, 18.0 / 9.0, 1.0};
+            double best = 99;
+            String bestName = null;
+            for (int i = 0; i < values.length; i += 1) {
+                double diff = Math.abs(r - values[i]);
+                if (diff < best) {
+                    best = diff;
+                    bestName = names[i];
+                }
+            }
+            if (bestName != null && best <= 0.04) return bestName;
+            int a = w;
+            int b = h;
+            while (b != 0) {
+                int t = a % b;
+                a = b;
+                b = t;
+            }
+            if (a <= 0) return w + ":" + h;
+            return (w / a) + ":" + (h / a);
         }
     }
 
