@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -48,6 +49,8 @@ import android.util.Range;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
+import android.view.WindowInsets;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -58,6 +61,8 @@ import android.content.DialogInterface;
 import android.content.SharedPreferences;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -91,13 +96,25 @@ public class MainActivity extends Activity {
     private TextView timerView;
     private TextView hintView;
     private View focusRing;
-    private Button recordBtn;
+    private View shutterView;
+    private View shutterInner;
     private Button switchBtn;
     private Button qualityBtn;
-    private Button photoBtn;
     private LinearLayout modeBar;
     private LinearLayout modeRowA;
-    private LinearLayout modeRowB;
+    private View topBar;
+    private View bottomBar;
+    private HorizontalScrollView modeScroll;
+    private ImageView galleryBtn;
+    private LinearLayout zoomRow;
+    private TextView zoomPill;
+    private final java.util.Map<Float, Button> zoomChips = new java.util.HashMap<>();
+    private ScaleGestureDetector scaleDetector;
+    private float zoom = 1f;
+    private float maxZoom = 1f;
+    private boolean zoomSupported = false;
+    private long lastScaleEnd = 0;
+    private long lastZoomApply = 0;
     private final java.util.Map<Integer, Button> modeButtons = new java.util.HashMap<>();
     private int mode = MODE_VIDEO;
     private java.util.List<VideoOption> slowOptions = new ArrayList<>();
@@ -182,7 +199,7 @@ public class MainActivity extends Activity {
         pv.gravity = Gravity.CENTER;
         root.addView(preview, pv);
 
-        /* بديل أسود مخفف بدل الشاشة الفاضية لحد ما أول فريم يظهر. */
+        /* بديل مخفف بدل الشاشة الفاضية لحد ما أول فريم يظهر. */
         FrameLayout starting = new FrameLayout(this);
         starting.setBackgroundColor(0xFF0E0E0E);
         starting.setClickable(false);
@@ -204,27 +221,27 @@ public class MainActivity extends Activity {
 
         timerView = new TextView(this);
         timerView.setTextColor(Color.WHITE);
-        timerView.setTextSize(18f);
+        timerView.setTextSize(15f);
         timerView.setTypeface(timerView.getTypeface(), android.graphics.Typeface.BOLD);
         timerView.setBackground(makePill(0x66000000));
-        timerView.setPadding(dp(14), dp(6), dp(14), dp(6));
+        timerView.setPadding(dp(14), dp(5), dp(14), dp(5));
         timerView.setVisibility(View.GONE);
         FrameLayout.LayoutParams tv = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tv.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        tv.topMargin = dp(28);
+        tv.topMargin = dp(58);
         stage.addView(timerView, tv);
 
         hintView = new TextView(this);
         hintView.setText("اضغط في أي مكان على الشاشة عشان تركّز وتضبط الإضاءة");
         hintView.setTextColor(0xFFEDEDED);
-        hintView.setTextSize(13f);
+        hintView.setTextSize(12f);
         hintView.setBackground(makePill(0x66000000));
-        hintView.setPadding(dp(12), dp(5), dp(12), dp(5));
+        hintView.setPadding(dp(12), dp(4), dp(12), dp(4));
         FrameLayout.LayoutParams hv = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         hv.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        hv.topMargin = dp(74);
+        hv.topMargin = dp(96);
         stage.addView(hintView, hv);
 
         focusRing = new View(this);
@@ -238,61 +255,24 @@ public class MainActivity extends Activity {
         fv.gravity = Gravity.TOP | Gravity.START;
         stage.addView(focusRing, fv);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER);
-        bar.setPadding(dp(10), dp(14), dp(10), dp(26));
-        bar.setBackgroundColor(0x99000000);
+        zoomPill = new TextView(this);
+        zoomPill.setTextColor(Color.WHITE);
+        zoomPill.setTextSize(13f);
+        zoomPill.setBackground(makePill(0x99000000));
+        zoomPill.setPadding(dp(14), dp(6), dp(14), dp(6));
+        zoomPill.setVisibility(View.GONE);
+        FrameLayout.LayoutParams zv = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        zv.gravity = Gravity.CENTER;
+        stage.addView(zoomPill, zv);
 
-        switchBtn = makeButton("تبديل الكاميرا", 0xFF222222);
-        qualityBtn = makeButton("1080p", 0xFF222222);
-        photoBtn = makeButton("صورة", 0xFF1B5E20);
-        recordBtn = makeButton("تسجيل", 0xFFC62828);
+        /* الشريط العلوي: الفلاش في الأول، والجودة في الآخر. */
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setPadding(dp(12), dp(10), dp(12), dp(6));
 
-        LinearLayout.LayoutParams side = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        side.setMargins(dp(5), 0, dp(5), 0);
-        bar.addView(switchBtn, side);
-        bar.addView(qualityBtn, side);
-        bar.addView(photoBtn, side);
-        bar.addView(recordBtn, new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
-
-        modeBar = new LinearLayout(this);
-        modeBar.setOrientation(LinearLayout.VERTICAL);
-        modeBar.setPadding(dp(4), dp(6), dp(4), dp(4));
-        modeBar.setBackgroundColor(0x99000000);
-        modeRowA = new LinearLayout(this);
-        modeRowA.setOrientation(LinearLayout.HORIZONTAL);
-        modeRowA.setGravity(Gravity.CENTER);
-        modeRowB = new LinearLayout(this);
-        modeRowB.setOrientation(LinearLayout.HORIZONTAL);
-        modeRowB.setGravity(Gravity.CENTER);
-        modeBar.addView(modeRowA);
-        modeBar.addView(modeRowB);
-        addModeButton("فيديو", MODE_VIDEO, true);
-        addModeButton("صورة", MODE_PHOTO, true);
-        addModeButton("ليلي", MODE_NIGHT, true);
-        addModeButton("مستندات", MODE_DOC, true);
-        addModeButton("بطيء", MODE_SLOW, false);
-        addModeButton("بانوراما", MODE_PANO, true);
-        addModeButton("بورتريه", MODE_PORTRAIT, true);
-
-        LinearLayout stack = new LinearLayout(this);
-        stack.setOrientation(LinearLayout.VERTICAL);
-        stack.addView(modeBar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        stack.addView(bar, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        FrameLayout.LayoutParams bv = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bv.gravity = Gravity.BOTTOM;
-        root.addView(stack, bv);
-
-        flashBtn = makeButton("فلاش: مطفي", 0xFF333333);
-        flashBtn.setTextSize(12f);
-        flashBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        flashBtn = chipButton("فلاش: مطفي");
         flashBtn.setVisibility(View.GONE);
         flashBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -301,31 +281,52 @@ public class MainActivity extends Activity {
                 refreshRepeating();
             }
         });
-        FrameLayout.LayoutParams fl = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fl.gravity = Gravity.TOP | Gravity.START;
-        fl.topMargin = dp(20);
-        fl.leftMargin = dp(10);
-        fl.rightMargin = dp(10);
-        root.addView(flashBtn, fl);
+        top.addView(flashBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
 
-        recordBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (mode == MODE_VIDEO || mode == MODE_SLOW) {
-                    if (recording) stopRecording(); else startRecording();
-                } else {
-                    takePhoto();
-                }
-            }
-        });
-        switchBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                if (recording) { toast("أوقف التسجيل الأول"); return; }
-                front = !front;
-                closeCamera();
-                openCamera();
-            }
-        });
+        View topSpacer = new View(this);
+        top.addView(topSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        zoomRow = new LinearLayout(this);
+        zoomRow.setOrientation(LinearLayout.HORIZONTAL);
+        zoomRow.setGravity(Gravity.CENTER);
+        zoomRow.setVisibility(View.GONE);
+        top.addView(zoomRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        FrameLayout.LayoutParams tlp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.gravity = Gravity.TOP;
+        root.addView(top, tlp);
+        topBar = top;
+
+        /* الشريط السفلي: الزوم، المودات، وصف التحكم. */
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.VERTICAL);
+        bottom.setGravity(Gravity.CENTER_HORIZONTAL);
+        bottom.setPadding(dp(10), dp(6), dp(10), dp(12));
+        bottom.setBackgroundColor(0xB3000000);
+
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setFillViewport(true);
+        modeRowA = new LinearLayout(this);
+        modeRowA.setOrientation(LinearLayout.HORIZONTAL);
+        modeRowA.setGravity(Gravity.CENTER);
+        scroll.addView(modeRowA, new HorizontalScrollView.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        bottom.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        modeScroll = scroll;
+        addModeButton("فيديو", MODE_VIDEO, true);
+        addModeButton("صورة", MODE_PHOTO, true);
+        addModeButton("ليلي", MODE_NIGHT, true);
+        addModeButton("مستندات", MODE_DOC, true);
+        addModeButton("بطيء", MODE_SLOW, false);
+        addModeButton("بانوراما", MODE_PANO, true);
+        addModeButton("بورتريه", MODE_PORTRAIT, true);
+
+        /* شريحة الدقة صغيرة فوق الزرار الكبير. */
+        qualityBtn = chipButton("1080p");
         qualityBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recording) { toast("أوقف التسجيل الأول"); return; }
@@ -337,14 +338,119 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        photoBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { takePhoto(); }
-        });
+        LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+        qlp.topMargin = dp(8);
+        bottom.addView(qualityBtn, qlp);
 
+        LinearLayout controls = new LinearLayout(this);
+        controls.setOrientation(LinearLayout.HORIZONTAL);
+        controls.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.topMargin = dp(8);
+        bottom.addView(controls, cp);
+
+        galleryBtn = new ImageView(this);
+        galleryBtn.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        GradientDrawable gbg = new GradientDrawable();
+        gbg.setShape(GradientDrawable.RECTANGLE);
+        gbg.setCornerRadius(dp(10));
+        gbg.setColor(0x33FFFFFF);
+        galleryBtn.setBackground(gbg);
+        galleryBtn.setVisibility(View.INVISIBLE);
+        galleryBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openLastImage(); }
+        });
+        controls.addView(galleryBtn, new LinearLayout.LayoutParams(dp(46), dp(46)));
+
+        View leftSpacer = new View(this);
+        controls.addView(leftSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        FrameLayout shutter = new FrameLayout(this);
+        GradientDrawable sring = new GradientDrawable();
+        sring.setShape(GradientDrawable.OVAL);
+        sring.setStroke(dp(4), 0xFFFFFFFF);
+        sring.setColor(Color.TRANSPARENT);
+        shutter.setBackground(sring);
+        shutterInner = new View(this);
+        GradientDrawable inner = new GradientDrawable();
+        inner.setShape(GradientDrawable.OVAL);
+        inner.setColor(0xFFFFFFFF);
+        shutterInner.setBackground(inner);
+        FrameLayout.LayoutParams ilp = new FrameLayout.LayoutParams(dp(60), dp(60));
+        ilp.gravity = Gravity.CENTER;
+        shutter.addView(shutterInner, ilp);
+        shutter.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (mode == MODE_VIDEO || mode == MODE_SLOW) {
+                    if (recording) stopRecording(); else startRecording();
+                } else {
+                    takePhoto();
+                }
+            }
+        });
+        shutterView = shutter;
+        controls.addView(shutter, new LinearLayout.LayoutParams(dp(76), dp(76)));
+
+        View rightSpacer = new View(this);
+        controls.addView(rightSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        switchBtn = chipButton("تبديل الكاميرا");
+        switchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (recording) { toast("أوقف التسجيل الأول"); return; }
+                front = !front;
+                zoom = 1f;                 /* الزوم بيرجع للأول لما نغيّر الكاميرا */
+                updateZoomChips();
+                closeCamera();
+                openCamera();
+            }
+        });
+        controls.addView(switchBtn, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)));
+
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.BOTTOM;
+        root.addView(bottom, blp);
+        bottomBar = bottom;
+
+        scaleDetector = new ScaleGestureDetector(this,
+                new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                    @Override public boolean onScale(ScaleGestureDetector detector) {
+                        if (!zoomSupported) return false;
+                        zoom = Math.max(1f, Math.min(maxZoom, zoom * detector.getScaleFactor()));
+                        showZoomPill();
+                        throttleZoom();
+                        return true;
+                    }
+                    @Override public void onScaleEnd(ScaleGestureDetector detector) {
+                        lastScaleEnd = System.currentTimeMillis();
+                        updateZoomChips();
+                        refreshRepeating();
+                        hideZoomPillLater();
+                    }
+                });
         preview.setOnTouchListener(new View.OnTouchListener() {
             @Override public boolean onTouch(View v, MotionEvent event) {
-                if (event.getAction() == MotionEvent.ACTION_UP) focusAt(event.getX(), event.getY());
+                if (scaleDetector != null) scaleDetector.onTouchEvent(event);
+                if (event.getAction() == MotionEvent.ACTION_UP
+                        && (scaleDetector == null || !scaleDetector.isInProgress())
+                        && System.currentTimeMillis() - lastScaleEnd > 250) {
+                    focusAt(event.getX(), event.getY());
+                }
                 return true;
+            }
+        });
+
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int topInset = insets.getSystemWindowInsetTop();
+                int botInset = insets.getSystemWindowInsetBottom();
+                if (topBar != null) topBar.setPadding(dp(12), dp(10) + topInset, dp(12), dp(6));
+                if (bottomBar != null) bottomBar.setPadding(dp(10), dp(6), dp(10), dp(12) + botInset);
+                return insets;
             }
         });
 
@@ -363,21 +469,45 @@ public class MainActivity extends Activity {
 
         setContentView(root);
         updateModeUi();
+        loadLastThumb();
+    }
+
+    /* زرار موحّد الشكل لكل الشرائح: نفس الارتفاع ونفس الحواف. */
+    private Button chipButton(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12f);
+        b.setTextColor(Color.WHITE);
+        b.setPadding(dp(14), 0, dp(14), 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(19));
+        bg.setColor(0x66000000);
+        b.setBackground(bg);
+        return b;
     }
 
     private void addModeButton(String text, final int value, boolean visible) {
         Button b = makeButton(text, 0xFF333333);
         b.setTextSize(12f);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
-                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(dp(3), 0, dp(3), 0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, dp(40));
+        lp.setMargins(dp(4), 0, dp(4), 0);
         b.setVisibility(visible ? View.VISIBLE : View.GONE);
         b.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { selectMode(value); }
         });
         modeButtons.put(value, b);
-        LinearLayout row = modeRowA.getChildCount() < 4 ? modeRowA : modeRowB;
-        row.addView(b, lp);
+        modeRowA.addView(b, lp);
     }
 
     private void selectMode(int value) {
@@ -402,12 +532,13 @@ public class MainActivity extends Activity {
         }
         boolean videoMode = mode == MODE_VIDEO || mode == MODE_SLOW;
         updateFlashUi();
-        if (photoBtn != null) photoBtn.setVisibility(View.GONE);
-        if (recordBtn != null) {
-            if (videoMode) recordBtn.setText(recording ? "إيقاف" : "تسجيل");
-            else if (mode == MODE_PANO) recordBtn.setText("صوّر " + (panoPixels.size() + 1) + " من " + PANO_FRAMES);
-            else recordBtn.setText("التقاط");
+        updateShutter();
+        updateZoomUi();
+        if (mode == MODE_PANO && hintView != null) {
+            hintView.setText("صوّر " + (panoPixels.size() + 1) + " من " + PANO_FRAMES
+                    + " — حرّك الموبايل لليمين شوية كل مرة");
         }
+        centreSelectedMode();
         if (qualityBtn != null) {
             boolean show;
             if (mode == MODE_SLOW) show = slowOptions.size() > 1;
@@ -494,12 +625,181 @@ public class MainActivity extends Activity {
 
     /* بيعيد الطلب المتكرر عشان الفلاش/التورش يتغيّر على المعاينة على طول. */
     private void refreshRepeating() {
-        if (session == null || cameraDevice == null) return;
+        if (session == null || cameraDevice == null || takingPhoto) return;
         if (session instanceof CameraConstrainedHighSpeedCaptureSession) return;
         try {
             int template = recording ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW;
             session.setRepeatingRequest(buildRequest(template).build(), null, bgHandler);
         } catch (Exception ignored) { }
+    }
+
+    /* ---------- الزوم ---------- */
+
+    private void updateZoomUi() {
+        if (zoomRow == null) return;
+        zoomChips.clear();
+        zoomRow.removeAllViews();
+        if (!zoomSupported || mode == MODE_SLOW) {
+            zoomRow.setVisibility(View.GONE);
+            return;
+        }
+        zoomRow.setVisibility(View.VISIBLE);
+        float[] steps = {1f, 2f, Math.max(2f, Math.round(maxZoom))};
+        for (final float value : steps) {
+            if (value > maxZoom + 0.05f) continue;
+            if (zoomChips.containsKey(value)) continue;
+            Button chip = chipButton(zoomLabel(value));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(32));
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            chip.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    zoom = Math.max(1f, Math.min(maxZoom, value));
+                    updateZoomChips();
+                    refreshRepeating();
+                }
+            });
+            zoomChips.put(value, chip);
+            zoomRow.addView(chip, lp);
+        }
+        updateZoomChips();
+    }
+
+    private String zoomLabel(float value) {
+        if (value <= 1.05f) return "1x";
+        return Math.round(value) + "x";
+    }
+
+    private void updateZoomChips() {
+        if (zoomChips.isEmpty()) return;
+        for (java.util.Map.Entry<Float, Button> entry : zoomChips.entrySet()) {
+            boolean active = Math.abs(entry.getKey() - zoom) < 0.2f;
+            GradientDrawable bg = new GradientDrawable();
+            bg.setShape(GradientDrawable.RECTANGLE);
+            bg.setCornerRadius(dp(16));
+            bg.setColor(active ? 0xFFC9A227 : 0x66000000);
+            entry.getValue().setBackground(bg);
+            entry.getValue().setTextColor(active ? 0xFF1A1A1A : Color.WHITE);
+        }
+    }
+
+    private void showZoomPill() {
+        if (zoomPill == null) return;
+        zoomPill.setText(String.format(Locale.US, "%.1fx", zoom));
+        zoomPill.setVisibility(View.VISIBLE);
+        ui.removeCallbacks(hidePill);
+    }
+
+    private void hideZoomPillLater() {
+        ui.removeCallbacks(hidePill);
+        ui.postDelayed(hidePill, 1100);
+    }
+
+    private final Runnable hidePill = new Runnable() {
+        @Override public void run() {
+            if (zoomPill != null) zoomPill.setVisibility(View.GONE);
+        }
+    };
+
+    private void throttleZoom() {
+        long now = System.currentTimeMillis();
+        if (now - lastZoomApply < 70) return;
+        lastZoomApply = now;
+        refreshRepeating();
+    }
+
+    /* الزوم بيتنفّذ على الكاميرا نفسها (crop region) فبيشتغل في الفيديو والصورة. */
+    private void applyZoom(CaptureRequest.Builder builder) {
+        if (!zoomSupported || characteristics == null) return;
+        if (mode == MODE_SLOW) return;
+        try {
+            Rect active = characteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+            if (active == null) return;
+            float z = Math.max(1f, Math.min(maxZoom, zoom));
+            int cropWidth = Math.round(active.width() / z);
+            int cropHeight = Math.round(active.height() / z);
+            int cx = active.left + active.width() / 2;
+            int cy = active.top + active.height() / 2;
+            int left = Math.max(active.left, cx - cropWidth / 2);
+            int top = Math.max(active.top, cy - cropHeight / 2);
+            Rect crop = new Rect(left, top,
+                    Math.min(active.right, left + cropWidth),
+                    Math.min(active.bottom, top + cropHeight));
+            builder.set(CaptureRequest.SCALER_CROP_REGION, crop);
+        } catch (Exception ignored) { }
+    }
+
+    /* ---------- شكل زرار التصوير ---------- */
+
+    private void updateShutter() {
+        if (shutterInner == null) return;
+        boolean videoMode = mode == MODE_VIDEO || mode == MODE_SLOW;
+        GradientDrawable d = new GradientDrawable();
+        if (recording) {
+            d.setShape(GradientDrawable.RECTANGLE);
+            d.setCornerRadius(dp(6));
+            d.setColor(0xFFE53935);
+            setShutterInnerSize(dp(30));
+        } else {
+            d.setShape(GradientDrawable.OVAL);
+            d.setColor(videoMode ? 0xFFE53935 : 0xFFFFFFFF);
+            setShutterInnerSize(dp(60));
+        }
+        shutterInner.setBackground(d);
+    }
+
+    private void setShutterInnerSize(int size) {
+        ViewGroup.LayoutParams lp = shutterInner.getLayoutParams();
+        if (lp.width == size && lp.height == size) return;
+        lp.width = size;
+        lp.height = size;
+        shutterInner.setLayoutParams(lp);
+    }
+
+    /* ---------- آخر صورة ---------- */
+
+    private void loadLastThumb() {
+        if (galleryBtn == null || prefs == null) return;
+        String saved = prefs.getString("last_image_uri", null);
+        if (saved == null) {
+            galleryBtn.setVisibility(View.INVISIBLE);
+            return;
+        }
+        try {
+            Uri uri = Uri.parse(saved);
+            Bitmap bmp;
+            if (Build.VERSION.SDK_INT >= 29) {
+                bmp = getContentResolver().loadThumbnail(uri, new Size(dp(46), dp(46)), null);
+            } else {
+                java.io.InputStream in = getContentResolver().openInputStream(uri);
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inSampleSize = 8;
+                bmp = BitmapFactory.decodeStream(in, null, o);
+                if (in != null) in.close();
+            }
+            if (bmp != null) {
+                galleryBtn.setImageBitmap(bmp);
+                galleryBtn.setVisibility(View.VISIBLE);
+            } else {
+                galleryBtn.setVisibility(View.INVISIBLE);
+            }
+        } catch (Exception e) {
+            galleryBtn.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    private void openLastImage() {
+        if (prefs == null) return;
+        String saved = prefs.getString("last_image_uri", null);
+        if (saved == null) return;
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(Uri.parse(saved), "image/jpeg");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(intent);
+        } catch (Exception e) {
+            toast("مفيش تطبيق صور يفتح الصورة");
+        }
     }
 
     private String megapixels(Size size) {
@@ -795,6 +1095,17 @@ public class MainActivity extends Activity {
         }
         if (!flashAvailable) flashMode = 0;
 
+        try {
+            Float max = characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            maxZoom = (max == null || max < 1f) ? 1f : max;
+        } catch (Exception ignored) {
+            maxZoom = 1f;
+        }
+        zoomSupported = maxZoom > 1.05f;
+        if (!zoomSupported) zoom = 1f;
+        else zoom = Math.max(1f, Math.min(maxZoom, zoom));
+        updateZoomUi();
+
         slowOptions.clear();
         try {
             StreamConfigurationMap map = characteristics.get(
@@ -1024,6 +1335,7 @@ public class MainActivity extends Activity {
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
         applyFlash(builder);
+        applyZoom(builder);
     }
 
     private void closeCamera() {
@@ -1403,7 +1715,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateRecordUi() {
-        recordBtn.setText(recording ? "إيقاف" : "تسجيل");
+        updateShutter();
         switchBtn.setEnabled(!recording);
         qualityBtn.setEnabled(!recording);
     }
@@ -1690,6 +2002,7 @@ public class MainActivity extends Activity {
                 ContentValues done = new ContentValues();
                 done.put(MediaStore.Images.Media.IS_PENDING, 0);
                 resolver.update(uri, done, null, null);
+                rememberLastImage(uri);
             } else {
                 File dir = new File(Environment.getExternalStoragePublicDirectory(
                         Environment.DIRECTORY_PICTURES), "CameraApp");
@@ -1700,10 +2013,33 @@ public class MainActivity extends Activity {
                 out.close();
                 MediaScannerConnection.scanFile(this, new String[]{file.getAbsolutePath()},
                         new String[]{"image/jpeg"}, null);
+                rememberLastImage(Uri.fromFile(file));
             }
         } catch (Exception error) {
             throw error;
         }
+    }
+
+    private void rememberLastImage(Uri uri) {
+        if (prefs != null && uri != null) {
+            prefs.edit().putString("last_image_uri", uri.toString()).apply();
+        }
+        if (ui != null) ui.post(new Runnable() {
+            @Override public void run() { loadLastThumb(); }
+        });
+    }
+
+    /* بيخلي المود المختار في نص شريط المودات. */
+    private void centreSelectedMode() {
+        if (modeScroll == null) return;
+        final Button selected = modeButtons.get(mode);
+        if (selected == null) return;
+        modeScroll.post(new Runnable() {
+            @Override public void run() {
+                int target = selected.getLeft() + selected.getWidth() / 2 - modeScroll.getWidth() / 2;
+                modeScroll.smoothScrollTo(Math.max(0, target), 0);
+            }
+        });
     }
 
     /* ---------- اختيار الجودة ---------- */
@@ -2000,4 +2336,4 @@ public class MainActivity extends Activity {
             }
         });
     }
-                }
+                       }
