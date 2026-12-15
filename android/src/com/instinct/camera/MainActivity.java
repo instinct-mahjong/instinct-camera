@@ -168,6 +168,7 @@ public class MainActivity extends Activity {
     private int flashMode = 0;                 /* 0 مطفي · 1 أوتو · 2 شغال */
     private boolean flashAvailable = false;
     private boolean photoMaxRes = false;
+    private String photoReason = "لسه مش متحدد";
     private boolean maxResRejected = false;
     private final Runnable reopenRunnable = new Runnable() {
         @Override public void run() { openWhenReady(); }
@@ -336,6 +337,12 @@ public class MainActivity extends Activity {
                     toast("أعلى دقة للصورة: " + photoSize.getWidth() + "x" + photoSize.getHeight()
                             + " (" + megapixels(photoSize) + ") · جودة JPEG 100");
                 }
+            }
+        });
+        qualityBtn.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override public boolean onLongClick(View v) {
+                showCameraReport();
+                return true;
             }
         });
         LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
@@ -1150,6 +1157,7 @@ public class MainActivity extends Activity {
        اللي فيها الـ64 ميجابكسل، وبعدها الخريطة العادية. */
     private Size pickPhotoSize(StreamConfigurationMap map) {
         photoMaxRes = false;
+        photoReason = "لسه مش متحدد";
         Size best = null;
         if (!maxResRejected && Build.VERSION.SDK_INT >= 31) {
             try {
@@ -1169,7 +1177,16 @@ public class MainActivity extends Activity {
                     }
                 }
             } catch (Exception ignored) { }
-            if (best != null) photoMaxRes = true;
+            if (best != null) {
+                photoMaxRes = true;
+                photoReason = "من خريطة الدقة الكاملة (multi-resolution)";
+            } else {
+                photoReason = "خريطة الدقة الكاملة مفيش فيها أكبر من العادي";
+            }
+        } else if (maxResRejected) {
+            photoReason = "الدقة الكاملة اترفضت وقت تجهيز السشن";
+        } else {
+            photoReason = "أندرويد أقل من ١٢";
         }
         if (best == null && map != null) {
             Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
@@ -1182,7 +1199,107 @@ public class MainActivity extends Activity {
                 }
             }
         }
-        return best == null ? new Size(1920, 1080) : best;
+        if (best == null) {
+            photoReason = "مفيش أي مقاس JPEG";
+            return new Size(1920, 1080);
+        }
+        if (!photoMaxRes) {
+            photoReason = photoReason + " · استخدمنا أكبر مقاس JPEG عادي";
+        }
+        return best;
+    }
+
+    /* تقرير مفصّل عن كل كاميرا في الموبايل: بنضغط مطوّل على شريحة الدقة. */
+    private String maxSizeText(Size[] sizes) {
+        if (sizes == null || sizes.length == 0) return "مفيش";
+        Size best = sizes[0];
+        for (Size s : sizes) {
+            if ((long) s.getWidth() * s.getHeight() > (long) best.getWidth() * best.getHeight()) best = s;
+        }
+        return best.getWidth() + "x" + best.getHeight() + " (" + sizes.length + " مقاس)";
+    }
+
+    private String cameraReport() {
+        StringBuilder sb = new StringBuilder();
+        try {
+            for (String id : cameraManager.getCameraIdList()) {
+                CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
+                Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                String side = "؟";
+                if (facing != null) {
+                    if (facing == CameraCharacteristics.LENS_FACING_FRONT) side = "أمامية";
+                    else if (facing == CameraCharacteristics.LENS_FACING_BACK) side = "خلفية";
+                    else side = "خارجية";
+                }
+                sb.append("كاميرا ").append(id).append(" — ").append(side).append("\n");
+                StreamConfigurationMap map = c.get(
+                        CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                if (map != null) {
+                    sb.append("  أكبر JPEG: ").append(maxSizeText(map.getOutputSizes(ImageFormat.JPEG))).append("\n");
+                    sb.append("  أكبر YUV: ").append(maxSizeText(map.getOutputSizes(ImageFormat.YUV_420_888))).append("\n");
+                    sb.append("  أكبر تسجيل: ").append(maxSizeText(map.getOutputSizes(MediaRecorder.class))).append("\n");
+                    Size[] hs = map.getHighSpeedVideoSizes();
+                    sb.append("  تصوير سريع: ").append(maxSizeText(hs)).append("\n");
+                } else {
+                    sb.append("  مفيش خريطة\n");
+                }
+                if (Build.VERSION.SDK_INT >= 31) {
+                    try {
+                        MultiResolutionStreamConfigurationMap big = c.get(
+                                CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP);
+                        if (big == null) {
+                            sb.append("  دقة كاملة (multi-res): الكاميرا مش مقدماها\n");
+                        } else {
+                            java.util.Collection<MultiResolutionStreamInfo> infos =
+                                    big.getOutputInfo(ImageFormat.JPEG);
+                            if (infos == null || infos.isEmpty()) {
+                                sb.append("  دقة كاملة (multi-res): فاضية\n");
+                            } else {
+                                sb.append("  دقة كاملة (multi-res):");
+                                for (MultiResolutionStreamInfo info : infos) {
+                                    sb.append(" ").append(info.getWidth()).append("x").append(info.getHeight());
+                                }
+                                sb.append("\n");
+                            }
+                        }
+                    } catch (Exception e) {
+                        sb.append("  دقة كاملة (multi-res): خطأ ")
+                                .append(e.getClass().getSimpleName()).append("\n");
+                    }
+                } else {
+                    sb.append("  دقة كاملة: أندرويد أقل من ١٢\n");
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= 28) {
+                        java.util.Set<String> physical = c.getPhysicalCameraIds();
+                        if (physical != null && !physical.isEmpty()) {
+                            sb.append("  كاميرات فرعية: ").append(physical.size()).append("\n");
+                        }
+                    }
+                } catch (Exception ignored) { }
+                sb.append("\n");
+            }
+        } catch (Exception e) {
+            sb.append("خطأ في قراءة الكاميرات: ").append(e.getClass().getSimpleName()).append("\n");
+        }
+        sb.append("التطبيق بيستخدم دلوقتي: ");
+        if (photoSize == null) sb.append("؟");
+        else sb.append(photoSize.getWidth()).append("x").append(photoSize.getHeight())
+                .append(" (").append(megapixels(photoSize)).append(")");
+        sb.append("\nالسبب: ").append(photoReason);
+        return sb.toString();
+    }
+
+    private void showCameraReport() {
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("تقرير الكاميرا")
+                    .setMessage(cameraReport())
+                    .setPositiveButton("تمام", null)
+                    .show();
+        } catch (Exception e) {
+            toast("مش قادر أطلع التقرير");
+        }
     }
 
     private void setupImageReader() {
@@ -2336,4 +2453,4 @@ public class MainActivity extends Activity {
             }
         });
     }
-                       }
+    }
