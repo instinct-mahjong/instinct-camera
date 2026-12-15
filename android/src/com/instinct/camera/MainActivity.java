@@ -7,6 +7,7 @@ import android.content.ContentValues;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Color;
+import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
 import android.graphics.drawable.GradientDrawable;
@@ -17,6 +18,10 @@ import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.StreamConfigurationMap;
+import android.media.Image;
+import android.media.ImageReader;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaRecorder;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
@@ -28,6 +33,7 @@ import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
+import android.util.Range;
 import android.util.Size;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -36,6 +42,9 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -45,6 +54,8 @@ import android.widget.Toast;
 import java.io.File;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.List;
@@ -63,6 +74,7 @@ public class MainActivity extends Activity {
     private Button recordBtn;
     private Button switchBtn;
     private Button qualityBtn;
+    private Button photoBtn;
 
     private CameraManager cameraManager;
     private CameraDevice cameraDevice;
@@ -82,6 +94,12 @@ public class MainActivity extends Activity {
     private boolean has4k = false;
     private boolean want4k = false;
 
+    private ImageReader imageReader;
+    private Size photoSize;
+    private final java.util.List<VideoOption> videoOptions = new ArrayList<>();
+    private VideoOption selectedOption;
+    private SharedPreferences prefs;
+    private boolean takingPhoto = false;
     private boolean recording = false;
     private long recordStart = 0;
     private MediaRecorder recorder;
@@ -96,6 +114,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         ui = new Handler(Looper.getMainLooper());
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        prefs = getSharedPreferences("camera", MODE_PRIVATE);
         cameraManager = (CameraManager) getSystemService(CAMERA_SERVICE);
         buildUi();
     }
@@ -161,6 +180,7 @@ public class MainActivity extends Activity {
 
         switchBtn = makeButton("تبديل الكاميرا", 0xFF222222);
         qualityBtn = makeButton("1080p", 0xFF222222);
+        photoBtn = makeButton("صورة", 0xFF1B5E20);
         recordBtn = makeButton("تسجيل", 0xFFC62828);
 
         LinearLayout.LayoutParams side = new LinearLayout.LayoutParams(0,
@@ -168,6 +188,7 @@ public class MainActivity extends Activity {
         side.setMargins(dp(5), 0, dp(5), 0);
         bar.addView(switchBtn, side);
         bar.addView(qualityBtn, side);
+        bar.addView(photoBtn, side);
         bar.addView(recordBtn, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
 
@@ -192,10 +213,11 @@ public class MainActivity extends Activity {
         qualityBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recording) { toast("أوقف التسجيل الأول"); return; }
-                want4k = !want4k;
-                closeCamera();
-                openCamera();
+                showQualityDialog();
             }
+        });
+        photoBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { takePhoto(); }
         });
 
         preview.setOnTouchListener(new View.OnTouchListener() {
@@ -367,26 +389,132 @@ public class MainActivity extends Activity {
         }
     }
 
+    /* بيجيب كل مقاسات الفيديو اللي الكاميرا بتدعمها، ويتأكد إن فيه إنكودر
+       (H.264 أو HEVC) بيقدر يعملها، ويسيب الباقي مخفي. */
     private void chooseSizes(StreamConfigurationMap map, int sensorOrientation) {
-        Size[] videoSizes = null;
-        if (map != null) videoSizes = map.getOutputSizes(MediaRecorder.class);
-        has4k = contains(videoSizes, 3840, 2160);
-        if (want4k && !has4k) want4k = false;
-        Size want = want4k ? new Size(3840, 2160) : new Size(1920, 1080);
-        videoSize = pickVideo(videoSizes, want);
+        videoOptions.clear();
+        Size[] recSizes = map == null ? null : map.getOutputSizes(MediaRecorder.class);
+        if (recSizes != null) {
+            java.util.List<Size> sorted = new ArrayList<>(Arrays.asList(recSizes));
+            Collections.sort(sorted, new Comparator<Size>() {
+                @Override public int compare(Size a, Size b) {
+                    return b.getWidth() * b.getHeight() - a.getWidth() * a.getHeight();
+                }
+            });
+            for (Size size : sorted) {
+                VideoOption option = optionFor(size);
+                if (option != null) videoOptions.add(option);
+            }
+        }
+        if (videoOptions.isEmpty()) {
+            videoOptions.add(new VideoOption(1920, 1080, 30, 16000000, "video/avc", null));
+        }
+        selectedOption = savedOption();
+        videoSize = new Size(selectedOption.width, selectedOption.height);
+        photoSize = pickPhotoSize(map);
         Size[] previewSizes = map == null ? null : map.getOutputSizes(SurfaceTexture.class);
         previewSize = pickPreview(previewSizes, videoSize);
+        setupImageReader();
         if (preview != null) {
-            /* في الوضع الرأسي الصورة بتتعرض بالطول، فالمعاينة بتاخد نفس نسبة 9:16. */
             int rotation = getWindowManager().getDefaultDisplay().getRotation();
             boolean portrait = rotation == Surface.ROTATION_0 || rotation == Surface.ROTATION_180;
             if (portrait) preview.setAspectRatio(previewSize.getHeight(), previewSize.getWidth());
             else preview.setAspectRatio(previewSize.getWidth(), previewSize.getHeight());
         }
         if (qualityBtn != null) {
-            qualityBtn.setVisibility(has4k ? View.VISIBLE : View.GONE);
-            qualityBtn.setText(want4k ? "4K" : "1080p");
+            qualityBtn.setVisibility(videoOptions.size() > 1 ? View.VISIBLE : View.GONE);
+            qualityBtn.setText(selectedOption.shortName());
         }
+    }
+
+    /* بيختار كوديك لكل مقاس: H.264 الأول، وبعده HEVC (اللي بيشيل 8K غالبًا). */
+    private VideoOption optionFor(Size size) {
+        String[] codecs = {"video/avc", "video/hevc"};
+        for (String mime : codecs) {
+            int fps = maxFpsFor(mime, size);
+            if (fps < 15) continue;
+            int useFps = Math.min(30, fps);
+            long bits = (long) size.getWidth() * size.getHeight() * useFps * 15L / 100L;
+            int bitrate = (int) Math.max(16000000L, Math.min(120000000L, bits));
+            return new VideoOption(size.getWidth(), size.getHeight(), useFps, bitrate, mime, null);
+        }
+        return null;
+    }
+
+    /* أعلى معدل إطارات بيقدره أي إنكودر على الجهاز للمقاس والكوديك ده. */
+    private int maxFpsFor(String mime, Size size) {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            int best = 0;
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (!info.isEncoder()) continue;
+                boolean hasType = false;
+                for (String type : info.getSupportedTypes()) {
+                    if (type.equalsIgnoreCase(mime)) hasType = true;
+                }
+                if (!hasType) continue;
+                MediaCodecInfo.VideoCapabilities caps =
+                        info.getCapabilitiesForType(mime).getVideoCapabilities();
+                if (!caps.isSizeSupported(size.getWidth(), size.getHeight())) continue;
+                Range<Double> range = caps.getSupportedFrameRatesFor(size.getWidth(), size.getHeight());
+                int top = (int) Math.floor(range.getUpper());
+                if (top > best) best = top;
+            }
+            return best;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    private Size pickPhotoSize(StreamConfigurationMap map) {
+        Size best = null;
+        if (map != null) {
+            Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
+            if (sizes != null) {
+                for (Size s : sizes) {
+                    if (s.getWidth() > 12000 || s.getHeight() > 9000) continue;
+                    if (best == null || (long) s.getWidth() * s.getHeight() > (long) best.getWidth() * best.getHeight()) {
+                        best = s;
+                    }
+                }
+            }
+        }
+        return best == null ? new Size(1920, 1080) : best;
+    }
+
+    private void setupImageReader() {
+        if (imageReader != null) {
+            try { imageReader.close(); } catch (Exception ignored) { }
+            imageReader = null;
+        }
+        if (photoSize == null) return;
+        try {
+            imageReader = ImageReader.newInstance(photoSize.getWidth(), photoSize.getHeight(),
+                    ImageFormat.JPEG, 2);
+            imageReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                @Override public void onImageAvailable(ImageReader reader) { savePhoto(reader); }
+            }, bgHandler);
+        } catch (Exception e) {
+            imageReader = null;
+        }
+    }
+
+    private VideoOption savedOption() {
+        String saved = prefs == null ? null : prefs.getString("video_mode", null);
+        if (saved != null) {
+            for (VideoOption option : videoOptions) {
+                if (saved.equals(option.width + "x" + option.height + "-" + option.mime)) return option;
+            }
+        }
+        for (VideoOption option : videoOptions) {
+            if (option.fps >= 24) return option;
+        }
+        return videoOptions.get(0);
+    }
+
+    private void rememberOption(VideoOption option) {
+        if (prefs == null) return;
+        prefs.edit().putString("video_mode", option.width + "x" + option.height + "-" + option.mime).apply();
     }
 
     private boolean contains(Size[] sizes, int w, int h) {
@@ -434,12 +562,15 @@ public class MainActivity extends Activity {
         releaseSurfaces();
         previewSurface = new Surface(st);
         final Surface surface = previewSurface;
+        java.util.List<Surface> surfaces = new ArrayList<>();
+        surfaces.add(surface);
+        if (imageReader != null) surfaces.add(imageReader.getSurface());
         try {
             CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
             builder.addTarget(surface);
             applyFocusModes(builder, false);
             sessionBuilder = builder;
-            cameraDevice.createCaptureSession(Arrays.asList(surface),
+            cameraDevice.createCaptureSession(surfaces,
                     new CameraCaptureSession.StateCallback() {
                         @Override public void onConfigured(CameraCaptureSession s) {
                             session = s;
@@ -579,10 +710,13 @@ public class MainActivity extends Activity {
         recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
         recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
         recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
-        recorder.setVideoSize(videoSize.getWidth(), videoSize.getHeight());
-        recorder.setVideoFrameRate(30);
-        int bitrate = videoSize.getWidth() >= 3000 ? 55000000 : 20000000;
-        recorder.setVideoEncodingBitRate(bitrate);
+        VideoOption option = selectedOption;
+        recorder.setVideoSize(option.width, option.height);
+        recorder.setVideoFrameRate(option.fps);
+        recorder.setVideoEncodingBitRate(option.bitrate);
+        if (option.isHevc()) {
+            recorder.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC);
+        }
         recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
         recorder.setAudioEncodingBitRate(192000);
         recorder.setAudioSamplingRate(48000);
@@ -782,6 +916,150 @@ public class MainActivity extends Activity {
         recordBtn.setText(recording ? "إيقاف" : "تسجيل");
         switchBtn.setEnabled(!recording);
         qualityBtn.setEnabled(!recording);
+    }
+
+    /* خيار جودة فيديو: مقاس + كوديك + معدل إطارات + بت ريت. */
+    static class VideoOption {
+        final int width;
+        final int height;
+        final int fps;
+        final int bitrate;
+        final String mime;
+        final String label;
+
+        VideoOption(int width, int height, int fps, int bitrate, String mime, String label) {
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.bitrate = bitrate;
+            this.mime = mime;
+            this.label = label;
+        }
+
+        boolean isHevc() {
+            return "video/hevc".equals(mime);
+        }
+
+        String shortName() {
+            if (width >= 7000) return "8K";
+            if (width >= 3800) return "4K";
+            if (width >= 2500) return "2.7K";
+            if (width >= 1900) return "1080p";
+            if (width >= 1200) return "720p";
+            return height + "p";
+        }
+
+        String describe() {
+            return shortName() + " · " + width + "x" + height + " · " + fps + " إطار/ث · "
+                    + (bitrate / 1000000) + " ميجابت/ث · " + (isHevc() ? "HEVC" : "H.264");
+        }
+    }
+
+    /* ---------- التصوير الفوتوغرافي ---------- */
+
+    private void takePhoto() {
+        if (session == null || imageReader == null || cameraDevice == null || takingPhoto) return;
+        if (recording) { toast("أوقف التسجيل الأول"); return; }
+        takingPhoto = true;
+        try {
+            CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            builder.addTarget(previewSurface);
+            builder.addTarget(imageReader.getSurface());
+            applyFocusModes(builder, false);
+            int rotation = getWindowManager().getDefaultDisplay().getRotation();
+            int degrees = 0;
+            if (rotation == Surface.ROTATION_90) degrees = 90;
+            else if (rotation == Surface.ROTATION_180) degrees = 180;
+            else if (rotation == Surface.ROTATION_270) degrees = 270;
+            Integer sensor = characteristics == null ? null
+                    : characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION);
+            int sensorOrientation = sensor == null ? 90 : sensor;
+            int jpegRotation = front
+                    ? (sensorOrientation + degrees) % 360
+                    : (sensorOrientation - degrees + 360) % 360;
+            builder.set(CaptureRequest.JPEG_ORIENTATION, jpegRotation);
+            session.capture(builder.build(), null, bgHandler);
+        } catch (Exception e) {
+            takingPhoto = false;
+            toast("مش قادر أصوّر دلوقتي");
+        }
+    }
+
+    private void savePhoto(ImageReader reader) {
+        Image image = null;
+        try {
+            image = reader.acquireNextImage();
+            if (image == null) return;
+            java.nio.ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+            byte[] bytes = new byte[buffer.remaining()];
+            buffer.get(bytes);
+            String name = "IMG_" + new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date()) + ".jpg";
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues values = new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                values.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH,
+                        Environment.DIRECTORY_PICTURES + "/CameraApp");
+                values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                ContentResolver resolver = getContentResolver();
+                Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) throw new Exception("insert failed");
+                java.io.OutputStream out = resolver.openOutputStream(uri);
+                if (out == null) throw new Exception("open failed");
+                out.write(bytes);
+                out.close();
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                resolver.update(uri, done, null, null);
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_PICTURES), "CameraApp");
+                if (!dir.exists() && !dir.mkdirs()) throw new Exception("mkdirs failed");
+                File file = new File(dir, name);
+                java.io.FileOutputStream out = new java.io.FileOutputStream(file);
+                out.write(bytes);
+                out.close();
+                MediaScannerConnection.scanFile(this, new String[]{file.getAbsolutePath()},
+                        new String[]{"image/jpeg"}, null);
+            }
+            runOnUiThread(new Runnable() {
+                @Override public void run() { toast("تم حفظ الصورة"); }
+            });
+        } catch (Exception e) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { toast("الصورة مش اتحفظت"); }
+            });
+        } finally {
+            if (image != null) image.close();
+            takingPhoto = false;
+        }
+    }
+
+    /* ---------- اختيار الجودة ---------- */
+
+    private void showQualityDialog() {
+        if (videoOptions.isEmpty()) { toast("مفيش خيارات جودة على الجهاز ده"); return; }
+        String[] items = new String[videoOptions.size()];
+        int checked = 0;
+        for (int i = 0; i < videoOptions.size(); i += 1) {
+            items[i] = videoOptions.get(i).describe();
+            if (videoOptions.get(i) == selectedOption) checked = i;
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(this);
+        builder.setTitle("جودة الفيديو");
+        builder.setSingleChoiceItems(items, checked, new DialogInterface.OnClickListener() {
+            @Override public void onClick(DialogInterface dialog, int which) {
+                VideoOption option = videoOptions.get(which);
+                selectedOption = option;
+                rememberOption(option);
+                dialog.dismiss();
+                if (qualityBtn != null) qualityBtn.setText(option.shortName());
+                closeCamera();
+                openCamera();
+            }
+        });
+        builder.setNegativeButton("إلغاء", null);
+        builder.show();
     }
 
     private void toast(final String text) {
