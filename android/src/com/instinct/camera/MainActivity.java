@@ -23,6 +23,8 @@ import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession;
 import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.MeteringRectangle;
 import android.hardware.camera2.params.MultiResolutionStreamConfigurationMap;
 import android.hardware.camera2.params.MultiResolutionStreamInfo;
@@ -1497,6 +1499,93 @@ public class MainActivity extends Activity {
         if (session == null || imageReader == null || cameraDevice == null || takingPhoto) return;
         if (recording) { toast("أوقف التسجيل الأول"); return; }
         takingPhoto = true;
+        settleThenCapture();
+    }
+
+    /* بنخلي التركيز والإضاءة يستقروا الأول (precapture) وبعدها بنصوّر،
+       عشان الصورة تطلع حادة ومضبوطة زي كاميرا الموبايل الأصلية. */
+    private void settleThenCapture() {
+        final long start = System.currentTimeMillis();
+        final boolean[] fired = {false};
+        try {
+            CaptureRequest.Builder settle = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
+            if (previewSurface != null) settle.addTarget(previewSurface);
+            applyFocusModes(settle, false);
+            settle.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
+            settle.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
+                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+            session.capture(settle.build(), new CameraCaptureSession.CaptureCallback() {
+                @Override public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest request,
+                                                         TotalCaptureResult result) {
+                    if (fired[0]) return;
+                    Integer ae = result.get(CaptureResult.CONTROL_AE_STATE);
+                    Integer af = result.get(CaptureResult.CONTROL_AF_STATE);
+                    boolean aeOk = ae == null
+                            || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                            || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+                            || ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
+                    boolean afOk = af == null
+                            || af == CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED
+                            || af == CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED
+                            || af == CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED;
+                    if ((aeOk && afOk) || System.currentTimeMillis() - start > 1500) {
+                        fired[0] = true;
+                        doCapture();
+                    }
+                }
+            }, bgHandler);
+            /* لو الكاميرا مش بتبعت نتايج، مش بنستنى أكتر من ١٨٠٠ مللي. */
+            ui.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (fired[0]) return;
+                    fired[0] = true;
+                    doCapture();
+                }
+            }, 1800);
+        } catch (Exception e) {
+            doCapture();
+        }
+    }
+
+    /* أعلى معالجة يدعمها الجهاز: تقليل شوشرة وجودة حافة وتون عالية. */
+    private void applyQuality(CaptureRequest.Builder builder) {
+        try {
+            int[] nr = characteristics.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+            if (nr != null) {
+                for (int m : nr) {
+                    if (m == CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) {
+                        builder.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                        break;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            int[] edge = characteristics.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+            if (edge != null) {
+                for (int m : edge) {
+                    if (m == CaptureRequest.EDGE_MODE_HIGH_QUALITY) {
+                        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY);
+                        break;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+        try {
+            int[] tone = characteristics.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+            if (tone != null) {
+                for (int m : tone) {
+                    if (m == CaptureRequest.TONEMAP_MODE_HIGH_QUALITY) {
+                        builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY);
+                        break;
+                    }
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void doCapture() {
         try {
             CaptureRequest.Builder builder = cameraDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
             builder.addTarget(previewSurface);
@@ -1529,6 +1618,7 @@ public class MainActivity extends Activity {
                     builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE);
                 }
             }
+            applyQuality(builder);
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegRotation);
             builder.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
             builder.set(CaptureRequest.JPEG_THUMBNAIL_QUALITY, (byte) 100);
@@ -1575,6 +1665,7 @@ public class MainActivity extends Activity {
         } finally {
             if (image != null) image.close();
             takingPhoto = false;
+            refreshRepeating();
         }
     }
 
@@ -1909,4 +2000,4 @@ public class MainActivity extends Activity {
             }
         });
     }
-            }
+                }
