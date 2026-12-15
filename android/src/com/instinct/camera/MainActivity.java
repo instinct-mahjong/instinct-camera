@@ -24,6 +24,8 @@ import android.hardware.camera2.CameraDevice;
 import android.hardware.camera2.CameraManager;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.MeteringRectangle;
+import android.hardware.camera2.params.MultiResolutionStreamConfigurationMap;
+import android.hardware.camera2.params.MultiResolutionStreamInfo;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
@@ -138,6 +140,22 @@ public class MainActivity extends Activity {
     private File pendingFile;
     private Runnable ticker;
     private boolean opening = false;
+    private View previewPlaceholder;
+    private TextView placeholderLabel;
+    private volatile boolean sawFrame = false;
+    private int previewAttempts = 0;
+    private int openRetries = 0;
+    private Button flashBtn;
+    private int flashMode = 0;                 /* 0 مطفي · 1 أوتو · 2 شغال */
+    private boolean flashAvailable = false;
+    private boolean photoMaxRes = false;
+    private boolean maxResRejected = false;
+    private final Runnable reopenRunnable = new Runnable() {
+        @Override public void run() { openWhenReady(); }
+    };
+    private final Runnable frameWatchdog = new Runnable() {
+        @Override public void run() { checkPreviewFrames(); }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -161,6 +179,22 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
         pv.gravity = Gravity.CENTER;
         root.addView(preview, pv);
+
+        /* بديل أسود مخفف بدل الشاشة الفاضية لحد ما أول فريم يظهر. */
+        FrameLayout starting = new FrameLayout(this);
+        starting.setBackgroundColor(0xFF0E0E0E);
+        starting.setClickable(false);
+        placeholderLabel = new TextView(this);
+        placeholderLabel.setText("بجهز الكاميرا");
+        placeholderLabel.setTextColor(0xFFBFBFBF);
+        placeholderLabel.setTextSize(15f);
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        plp.gravity = Gravity.CENTER;
+        starting.addView(placeholderLabel, plp);
+        root.addView(starting, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        previewPlaceholder = starting;
 
         stage = new FrameLayout(this);
         root.addView(stage, new FrameLayout.LayoutParams(
@@ -254,6 +288,25 @@ public class MainActivity extends Activity {
         bv.gravity = Gravity.BOTTOM;
         root.addView(stack, bv);
 
+        flashBtn = makeButton("فلاش: مطفي", 0xFF333333);
+        flashBtn.setTextSize(12f);
+        flashBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
+        flashBtn.setVisibility(View.GONE);
+        flashBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                flashMode = (flashMode + 1) % 3;
+                updateFlashUi();
+                refreshRepeating();
+            }
+        });
+        FrameLayout.LayoutParams fl = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fl.gravity = Gravity.TOP | Gravity.START;
+        fl.topMargin = dp(20);
+        fl.leftMargin = dp(10);
+        fl.rightMargin = dp(10);
+        root.addView(flashBtn, fl);
+
         recordBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (mode == MODE_VIDEO || mode == MODE_SLOW) {
@@ -274,7 +327,12 @@ public class MainActivity extends Activity {
         qualityBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 if (recording) { toast("أوقف التسجيل الأول"); return; }
-                if (mode == MODE_SLOW) showSlowDialog(); else showQualityDialog();
+                if (mode == MODE_SLOW) showSlowDialog();
+                else if (mode == MODE_VIDEO) showQualityDialog();
+                else if (photoSize != null) {
+                    toast("أعلى دقة للصورة: " + photoSize.getWidth() + "x" + photoSize.getHeight()
+                            + " (" + megapixels(photoSize) + ") · جودة JPEG 100");
+                }
             }
         });
         photoBtn.setOnClickListener(new View.OnClickListener() {
@@ -285,6 +343,19 @@ public class MainActivity extends Activity {
             @Override public boolean onTouch(View v, MotionEvent event) {
                 if (event.getAction() == MotionEvent.ACTION_UP) focusAt(event.getX(), event.getY());
                 return true;
+            }
+        });
+
+        preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                openWhenReady();
+            }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                openWhenReady();
+            }
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) { return true; }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+                if (!sawFrame) onFirstFrame();
             }
         });
 
@@ -328,6 +399,7 @@ public class MainActivity extends Activity {
             entry.getValue().setBackground(bg);
         }
         boolean videoMode = mode == MODE_VIDEO || mode == MODE_SLOW;
+        updateFlashUi();
         if (photoBtn != null) photoBtn.setVisibility(View.GONE);
         if (recordBtn != null) {
             if (videoMode) recordBtn.setText(recording ? "إيقاف" : "تسجيل");
@@ -338,10 +410,11 @@ public class MainActivity extends Activity {
             boolean show;
             if (mode == MODE_SLOW) show = slowOptions.size() > 1;
             else if (mode == MODE_VIDEO) show = videoOptions.size() > 1;
-            else show = false;
+            else show = photoSize != null;
             qualityBtn.setVisibility(show ? View.VISIBLE : View.GONE);
             if (mode == MODE_SLOW && slowOption != null) qualityBtn.setText(slowOption.shortName());
-            else if (selectedOption != null) qualityBtn.setText(selectedOption.shortName());
+            else if (mode == MODE_VIDEO && selectedOption != null) qualityBtn.setText(selectedOption.shortName());
+            else if (photoSize != null) qualityBtn.setText(megapixels(photoSize));
         }
         if (hintView != null && !recording) {
             if (mode == MODE_NIGHT) {
@@ -381,6 +454,56 @@ public class MainActivity extends Activity {
         d.setCornerRadius(dp(20));
         d.setColor(color);
         return d;
+    }
+
+    private String flashLabel() {
+        if (flashMode == 1) return "فلاش: أوتو";
+        if (flashMode == 2) return "فلاش: شغال";
+        return "فلاش: مطفي";
+    }
+
+    private void updateFlashUi() {
+        if (flashBtn == null) return;
+        boolean show = flashAvailable && mode != MODE_SLOW;
+        flashBtn.setVisibility(show ? View.VISIBLE : View.GONE);
+        if (!show) return;
+        flashBtn.setText(flashLabel());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.RECTANGLE);
+        bg.setCornerRadius(dp(18));
+        bg.setColor(flashMode == 0 ? 0xFF333333 : 0xFFC9A227);
+        flashBtn.setBackground(bg);
+    }
+
+    /* بيحط وضع الفلاش على الطلب: في الفيديو تورش، وفي الصور أوف/أوتو/سينجل. */
+    private void applyFlash(CaptureRequest.Builder builder) {
+        if (!flashAvailable) return;
+        boolean videoMode = mode == MODE_VIDEO || mode == MODE_SLOW;
+        if (videoMode) {
+            if (mode == MODE_SLOW) return;   /* السشن السريع مش بيدعم الفلاش */
+            boolean torch = flashMode == 2 || (flashMode == 1 && recording);
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+            builder.set(CaptureRequest.FLASH_MODE,
+                    torch ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF);
+        } else {
+            builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+        }
+    }
+
+    /* بيعيد الطلب المتكرر عشان الفلاش/التورش يتغيّر على المعاينة على طول. */
+    private void refreshRepeating() {
+        if (session == null || cameraDevice == null) return;
+        if (session instanceof CameraConstrainedHighSpeedCaptureSession) return;
+        try {
+            int template = recording ? CameraDevice.TEMPLATE_RECORD : CameraDevice.TEMPLATE_PREVIEW;
+            session.setRepeatingRequest(buildRequest(template).build(), null, bgHandler);
+        } catch (Exception ignored) { }
+    }
+
+    private String megapixels(Size size) {
+        long pixels = (long) size.getWidth() * size.getHeight();
+        long mp = Math.round(pixels / 1000000.0);
+        return mp + "MP";
     }
 
     private int dp(int value) {
@@ -425,18 +548,9 @@ public class MainActivity extends Activity {
             askPermissions();
             return;
         }
-        if (preview.isAvailable()) {
-            openCamera();
-        } else {
-            preview.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
-                @Override public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                    openCamera();
-                }
-                @Override public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) { }
-                @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) { return true; }
-                @Override public void onSurfaceTextureUpdated(SurfaceTexture surface) { }
-            });
-        }
+        /* مش بنفتح الكاميرا قبل ما الـTextureView يبقى متقاس ومتعلق في الشاشة،
+           وإلا أول فريم بيتضيع والشاشة تفضل سودا. */
+        openWhenReady();
     }
 
     @Override
@@ -462,6 +576,47 @@ public class MainActivity extends Activity {
         bgHandler = null;
     }
 
+    /* بيفتح الكاميرا بس لما سطح المعاينة يبقى موجود ومقاسه أكبر من صفر. */
+    private void openWhenReady() {
+        ui.removeCallbacks(reopenRunnable);
+        if (preview == null || !hasPermissions()) return;
+        if (!preview.isAvailable()) return;
+        if (preview.getWidth() <= 0 || preview.getHeight() <= 0) {
+            ui.postDelayed(reopenRunnable, 80);
+            return;
+        }
+        openCamera();
+    }
+
+    private void showStarting() {
+        if (previewPlaceholder != null) {
+            if (placeholderLabel != null) placeholderLabel.setText("بجهز الكاميرا");
+            previewPlaceholder.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void onFirstFrame() {
+        sawFrame = true;
+        ui.removeCallbacks(frameWatchdog);
+        if (previewPlaceholder != null) previewPlaceholder.setVisibility(View.GONE);
+    }
+
+    /* لو السشن اتظبط وبعدها مفيش فريم وصل، بنعيد بناء السشن مرة أو مرتين
+       بدل ما الشاشة تفضل سودا من غير ما حد يعرف. */
+    private void checkPreviewFrames() {
+        if (sawFrame || recording || takingPhoto || cameraDevice == null) return;
+        if (previewAttempts >= 2) {
+            if (placeholderLabel != null) {
+                placeholderLabel.setText("المعاينة مش ظاهرة — دوس «تبديل الكاميرا»");
+            }
+            return;
+        }
+        previewAttempts++;
+        try { if (session != null) { session.close(); session = null; } } catch (Exception ignored) { }
+        releaseSurfaces();
+        createPreviewSession();
+    }
+
     /* ---------- الكاميرا ---------- */
 
     private String pickCameraId(boolean useFront) {
@@ -483,6 +638,7 @@ public class MainActivity extends Activity {
 
     private void openCamera() {
         if (opening || cameraDevice != null) return;
+        ui.removeCallbacks(reopenRunnable);
         try {
             String id = pickCameraId(front);
             if (id == null) { toast("مفيش كاميرا متاحة على الجهاز"); return; }
@@ -492,9 +648,13 @@ public class MainActivity extends Activity {
             chooseSizes(characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP),
                     sensor == null ? 90 : sensor);
             opening = true;
+            sawFrame = false;
+            previewAttempts = 0;
+            showStarting();
             cameraManager.openCamera(id, new CameraDevice.StateCallback() {
                 @Override public void onOpened(CameraDevice camera) {
                     opening = false;
+                    openRetries = 0;
                     cameraDevice = camera;
                     createPreviewSession();
                 }
@@ -507,7 +667,13 @@ public class MainActivity extends Activity {
                     opening = false;
                     camera.close();
                     cameraDevice = null;
-                    toast("الكاميرا وقعت، اقفل التطبيق وافتحه تاني");
+                    if (openRetries < 4) {
+                        openRetries++;
+                        ui.postDelayed(reopenRunnable, 300);
+                    } else {
+                        openRetries = 0;
+                        toast("الكاميرا وقعت، اقفل التطبيق وافتحه تاني");
+                    }
                 }
             }, bgHandler);
         } catch (SecurityException e) {
@@ -515,7 +681,14 @@ public class MainActivity extends Activity {
             toast("مفيش إذن للكاميرا");
         } catch (Exception e) {
             opening = false;
-            toast("مش قادر أفتح الكاميرا");
+            /* الكاميرا القديمة ممكن تبقى لسه بتتقفل، فبنستنى شوية ونجرب تاني. */
+            if (openRetries < 4) {
+                openRetries++;
+                ui.postDelayed(reopenRunnable, 250);
+            } else {
+                openRetries = 0;
+                toast("مش قادر أفتح الكاميرا");
+            }
         }
     }
 
@@ -552,10 +725,7 @@ public class MainActivity extends Activity {
             if (portrait) preview.setAspectRatio(previewSize.getHeight(), previewSize.getWidth());
             else preview.setAspectRatio(previewSize.getWidth(), previewSize.getHeight());
         }
-        if (qualityBtn != null) {
-            qualityBtn.setVisibility(videoOptions.size() > 1 ? View.VISIBLE : View.GONE);
-            qualityBtn.setText(selectedOption.shortName());
-        }
+        updateModeUi();
     }
 
     /* بيختار كوديك لكل مقاس: H.264 الأول، وبعده HEVC (اللي بيشيل 8K غالبًا). */
@@ -615,6 +785,14 @@ public class MainActivity extends Activity {
             if (iso != null) maxIso = iso.getUpper();
         } catch (Exception ignored) { }
 
+        try {
+            Boolean hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+            flashAvailable = hasFlash != null && hasFlash;
+        } catch (Exception ignored) {
+            flashAvailable = false;
+        }
+        if (!flashAvailable) flashMode = 0;
+
         slowOptions.clear();
         try {
             StreamConfigurationMap map = characteristics.get(
@@ -655,9 +833,32 @@ public class MainActivity extends Activity {
         }
     }
 
+    /* أعلى دقة صورة: بنسأل الأول عن خريطة الدقة الكاملة (multi-resolution، أندرويد ١٢+)
+       اللي فيها الـ64 ميجابكسل، وبعدها الخريطة العادية. */
     private Size pickPhotoSize(StreamConfigurationMap map) {
+        photoMaxRes = false;
         Size best = null;
-        if (map != null) {
+        if (!maxResRejected && Build.VERSION.SDK_INT >= 31) {
+            try {
+                MultiResolutionStreamConfigurationMap big = characteristics == null ? null
+                        : characteristics.get(CameraCharacteristics.SCALER_MULTI_RESOLUTION_STREAM_CONFIGURATION_MAP);
+                if (big != null) {
+                    java.util.Collection<MultiResolutionStreamInfo> infos = big.getOutputInfo(ImageFormat.JPEG);
+                    if (infos != null) {
+                        for (MultiResolutionStreamInfo info : infos) {
+                            int w = info.getWidth();
+                            int h = info.getHeight();
+                            if (w > 12000 || h > 9000) continue;
+                            if (best == null || (long) w * h > (long) best.getWidth() * best.getHeight()) {
+                                best = new Size(w, h);
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) { }
+            if (best != null) photoMaxRes = true;
+        }
+        if (best == null && map != null) {
             Size[] sizes = map.getOutputSizes(ImageFormat.JPEG);
             if (sizes != null) {
                 for (Size s : sizes) {
@@ -678,8 +879,9 @@ public class MainActivity extends Activity {
         }
         if (photoSize == null) return;
         try {
+            int buffers = (long) photoSize.getWidth() * photoSize.getHeight() > 20000000L ? 1 : 2;
             imageReader = ImageReader.newInstance(photoSize.getWidth(), photoSize.getHeight(),
-                    ImageFormat.JPEG, 2);
+                    ImageFormat.JPEG, buffers);
             imageReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                 @Override public void onImageAvailable(ImageReader reader) { savePhoto(reader); }
             }, bgHandler);
@@ -760,6 +962,7 @@ public class MainActivity extends Activity {
         SurfaceTexture st = previewTexture();
         if (st == null) return;
         releaseSurfaces();
+        sawFrame = false;
         previewSurface = new Surface(st);
         final Surface surface = previewSurface;
         java.util.List<Surface> surfaces = new ArrayList<>();
@@ -779,6 +982,8 @@ public class MainActivity extends Activity {
                             } catch (Exception e) {
                                 toast("مش قادر أشغّل المعاينة");
                             }
+                            ui.removeCallbacks(frameWatchdog);
+                            ui.postDelayed(frameWatchdog, 1600);
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     if (hintView != null) hintView.setVisibility(View.VISIBLE);
@@ -786,6 +991,19 @@ public class MainActivity extends Activity {
                             });
                         }
                         @Override public void onConfigureFailed(CameraCaptureSession s) {
+                            /* لو الدقة الكاملة (٦٤ ميجابكسل) مش قابلة للدمج مع المعاينة
+                               بنرجع لأكبر دقة عادية بدل ما الشاشة تفضل سودا. */
+                            if (photoMaxRes && !maxResRejected) {
+                                maxResRejected = true;
+                                try {
+                                    StreamConfigurationMap map = characteristics == null ? null
+                                            : characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                                    photoSize = pickPhotoSize(map);
+                                    setupImageReader();
+                                    createPreviewSession();
+                                    return;
+                                } catch (Exception ignored) { }
+                            }
                             toast("مش قادر أجهّز الكاميرا");
                         }
                     }, bgHandler);
@@ -803,6 +1021,7 @@ public class MainActivity extends Activity {
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+        applyFlash(builder);
     }
 
     private void closeCamera() {
@@ -813,6 +1032,9 @@ public class MainActivity extends Activity {
         opening = false;
         sessionBuilder = null;
         releaseSurfaces();
+        ui.removeCallbacks(frameWatchdog);
+        sawFrame = false;
+        showStarting();
     }
 
     /* ---------- التركيز باللمس ---------- */
@@ -1291,7 +1513,25 @@ public class MainActivity extends Activity {
             int jpegRotation = front
                     ? (sensorOrientation + degrees) % 360
                     : (sensorOrientation - degrees + 360) % 360;
+            if (flashAvailable) {
+                boolean manual = mode == MODE_NIGHT && manualExposureOk && maxExposureNs > 0 && maxIso > 0;
+                if (manual) {
+                    builder.set(CaptureRequest.FLASH_MODE,
+                            flashMode == 0 ? CaptureRequest.FLASH_MODE_OFF : CaptureRequest.FLASH_MODE_SINGLE);
+                } else if (flashMode == 0) {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                } else if (flashMode == 1) {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                } else {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+                    builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_SINGLE);
+                }
+            }
             builder.set(CaptureRequest.JPEG_ORIENTATION, jpegRotation);
+            builder.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
+            builder.set(CaptureRequest.JPEG_THUMBNAIL_QUALITY, (byte) 100);
             if (mode == MODE_NIGHT) {
                 if (manualExposureOk && maxExposureNs > 0 && maxIso > 0) {
                     long exposure = (long) Math.min(maxExposureNs, 1000000000L);
@@ -1669,4 +1909,4 @@ public class MainActivity extends Activity {
             }
         });
     }
-                }
+            }
